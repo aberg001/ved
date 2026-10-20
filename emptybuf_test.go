@@ -10,9 +10,7 @@ func TestCommandsOnEmptyBuffer(t *testing.T) {
 					t.Fatalf("panic on %q: %v", c, r)
 				}
 			}()
-			b := &Buffer{}
-			e := NewEngine("", b)
-			ApplyCommand(b, e, c, false)
+			Apply(EditState{}, c)
 		}()
 	}
 }

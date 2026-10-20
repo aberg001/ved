@@ -2,30 +2,22 @@ package main
 
 import "testing"
 
-// Regression tests for move/copy destination validation (notes.txt:
-// "moving two lines, maybe from the end of the file" — out-of-range
-// destinations were silently clamped and left dot beyond EOF).
 func runM(t *testing.T, cmds ...string) (lines []string, dot int) {
 	t.Helper()
-	b := &Buffer{Lines: []string{"a", "b", "c", "d", "e"}}
-	e := NewEngine("t.txt", b)
-	for _, c := range cmds {
-		if err := ApplyCommand(b, e, c, false); err != nil {
-			t.Fatalf("cmd %q: unexpected error %v", c, err)
-		}
+	st, errs := applyScript([]string{"a", "b", "c", "d", "e"}, cmds...)
+	if len(errs) > 0 {
+		t.Fatalf("cmd %q: unexpected error %v", cmds, errs)
 	}
-	return b.Lines, e.CurLine
+	return st.Lines, st.Dot
 }
 
 func runMErr(t *testing.T, cmds ...string) error {
 	t.Helper()
-	b := &Buffer{Lines: []string{"a", "b", "c", "d", "e"}}
-	e := NewEngine("t.txt", b)
-	var last error
-	for _, c := range cmds {
-		last = ApplyCommand(b, e, c, false)
+	_, errs := applyScript([]string{"a", "b", "c", "d", "e"}, cmds...)
+	if len(errs) == 0 {
+		return nil
 	}
-	return last
+	return errs[len(errs)-1]
 }
 
 func TestMoveDestRange(t *testing.T) {
@@ -56,7 +48,6 @@ func TestMoveDestInvalid(t *testing.T) {
 }
 
 func TestDestOutOfRange(t *testing.T) {
-	// These used to be silently clamped to EOF with dot beyond the buffer.
 	for _, cmd := range []string{"1m6", "1t6", "1,2t99", "1,2m99"} {
 		if err := runMErr(t, cmd); err == nil {
 			t.Errorf("%s: expected address out of range, got nil", cmd)

@@ -1,160 +1,354 @@
 package main
 
-import "strings"
-
-// Command is one entry in the history: one ed command, possibly multi-line
-// (a/i/c bodies live in the same entry until the terminating ".").
-type Command struct {
-	Text string
-	// Err records an execution error so re-running during replay surfaces it.
-	Err string
-	// Hidden marks commands executed silently (e.g. from ~/.vedrc): applied
-	// by replay but not shown in the command history pane.
-	Hidden bool
-}
-
-// History is a linear list of commands plus a cursor. cursor == len(cmds)
-// means the cursor sits on the fresh empty line at the end.
-type History struct {
-	Cmds  []Command
-	Cursor int // index of the command being edited; len(Cmds) = new line
-}
-
-// Nearest-snapshot replay support -------------------------------------------
-
-type Snapshot struct {
-	AfterIndex int // buffer state after commands [0..AfterIndex] applied
-	Buf        *Buffer
-	Dot        int // current address (1-based) after those commands
-}
-
-// Engine holds buffer, history, snapshots, and current addresses.
+// MoveInfo is the block an m or t command moved or copied.
+// L1 and L2 are the 1-based source range in the pre-command buffer.
+// Dest is the line the block was inserted after, in those same coordinates.
 type MoveInfo struct {
-	L1, L2 int  // 1-based source range in the pre-command buffer
-	Dest   int  // destination (block inserted after this line, pre-command coords)
-	Copy   bool // true for t, false for m
+	L1, L2 int
+	Dest   int
+	Copy   bool
 }
 
-type Engine struct {
-	Filename  string
-	Base      *Buffer // pristine buffer as loaded
-	Hist      History
-	Snapshots []Snapshot // snapshots[0] = base (AfterIndex -1)
-	CurLine   int        // current address (1-based); 0 = none
-	Replay    *int       // during replay: dot lives here, not CurLine
-	LastRegex string
-	Modified bool
+// EditState is the buffer, dot, and marks one command produces.
+// Apply returns a new value and does not touch the filesystem.
+type EditState struct {
+	Lines       []string
+	Dot         int
+	Marks       map[byte]int
+	LastRegex   string
+	Filename    string
+	HMode       bool
+	ShowNumbers bool
+	StickyErr   string
+	Msg         string
+	Move        *MoveInfo
+}
+
+// QuitClass separates a warning quit from a forced quit and from wq.
+type QuitClass int
+
+const (
+	QuitNone QuitClass = iota
+	QuitWarn
+	QuitForce
+	QuitAfterWrite
+)
+
+// EffectKind is a file or shell action Apply refused to perform.
+type EffectKind int
+
+const (
+	EffectWrite EffectKind = iota
+	EffectAppend
+	EffectRead
+	EffectShell
+	EffectQuit
+)
+
+// Effect is one side effect. Lines on a write is the pure slice at the
+// moment that write was recorded, with no earlier read spliced in.
+// At on a read is the gap before lines[At] in that pure slice.
+type Effect struct {
+	Kind    EffectKind
+	Path    string
+	Shell   string
+	Quit    QuitClass
+	Lines   []string
+	At      int
+	Replace bool
+}
+
+// Node is one command and, once committed, the state it produced.
+// A node is pruned when State == nil && !Stale && !Open. PR 2 does not prune.
+type Node struct {
+	Text     string
+	Hidden   bool
+	Open     bool
+	Err      string
+	ShellOut string
+	State    *EditState
+	Stale    bool
+	Pin      bool
+}
+
+// StateList is the sentinel root plus the command nodes.
+// Cursor == len(Nodes) is the fresh line.
+type StateList struct {
+	Root       EditState
+	Nodes      []Node
+	Cursor     int
+	Saved      []string
 	WarnedQuit bool
-	QuitRequested bool
-	LastMsg string
-	PreviewErr string // live-edit preview error, shown while typing
-	LastMove *MoveInfo // set by m/t; nil for any other command
-	ShowNumbers bool // display preference: gutter line numbers
-	Marks map[byte]int // named marks set by k, addressed with 'x
-	HMode bool // auto-print error messages (H toggle)
-	snapEvery int
 }
 
-func NewEngine(filename string, b *Buffer) *Engine {
-	e := &Engine{
-		Filename:  filename,
-		Base:      b.Clone(),
-		CurLine:   len(b.Lines),
-		Marks:     map[byte]int{},
-		snapEvery: 16,
+// NewList loads a file's lines as the root. Dot starts at the last line,
+// or 0 when the buffer is empty. Saved matches those lines.
+func NewList(filename string, lines []string) *StateList {
+	cp := append([]string(nil), lines...)
+	return &StateList{
+		Root: EditState{
+			Lines:    cp,
+			Dot:      len(cp),
+			Marks:    map[byte]int{},
+			Filename: filename,
+		},
+		Saved: append([]string(nil), cp...),
 	}
-	e.Snapshots = []Snapshot{{AfterIndex: -1, Buf: b.Clone(), Dot: len(b.Lines)}}
-	return e
 }
 
-// getDot returns the current address: the replay cursor when replaying,
-// otherwise the live dot.
-func (e *Engine) getDot() int {
-	if e.Replay != nil {
-		return *e.Replay
+func statePtr(st EditState) *EditState {
+	c := cloneState(st)
+	return &c
+}
+
+// parentState is the state a command at index i is applied to.
+func (l *StateList) parentState(i int) EditState {
+	if i <= 0 {
+		return cloneState(l.Root)
 	}
-	return e.CurLine
+	return l.nodeState(i - 1)
 }
 
-// setDot sets the current address for both live and replay contexts.
-func (e *Engine) setDot(n int) {
-	if e.Replay != nil {
-		*e.Replay = n
+// nodeState is the stored state of node i, or a preview when the node is open.
+func (l *StateList) nodeState(i int) EditState {
+	if i < 0 || i >= len(l.Nodes) {
+		return cloneState(l.Root)
 	}
-	e.CurLine = n
+	n := &l.Nodes[i]
+	if n.Open {
+		return l.openPreview(i)
+	}
+	l.materialize(i)
+	if n.State == nil {
+		return l.openPreview(i)
+	}
+	return cloneState(*n.State)
 }
 
-// StateAt returns the buffer after commands [0..n] have been applied.
-func (e *Engine) StateAt(n int) *Buffer {
-	// find nearest snapshot at or before n
-	// replay must not clobber the live LastError or LastMsg (e.g. the q warning)
-	saved := LastError
-	savedMsg := e.LastMsg
-	defer func() { LastError = saved; e.LastMsg = savedMsg }()
-	si := 0
-	for i, s := range e.Snapshots {
-		if s.AfterIndex <= n {
-			si = i
-		} else {
+// tipState is the state the fresh line is applied to.
+func (l *StateList) tipState() EditState {
+	if len(l.Nodes) == 0 {
+		return cloneState(l.Root)
+	}
+	return l.nodeState(len(l.Nodes) - 1)
+}
+
+// emptyPromptPair is the tip and its parent, the diff drawn at an empty prompt.
+func (l *StateList) emptyPromptPair() (shown, parent EditState) {
+	if len(l.Nodes) == 0 {
+		return cloneState(l.Root), cloneState(l.Root)
+	}
+	shown = l.tipState()
+	if len(l.Nodes) == 1 {
+		return shown, cloneState(l.Root)
+	}
+	return shown, l.parentState(len(l.Nodes) - 1)
+}
+
+func (l *StateList) openPreview(i int) EditState {
+	parent := cloneState(l.Root)
+	if i > 0 {
+		parent = l.parentState(i)
+	}
+	next, _, _ := Apply(parent, l.Nodes[i].Text)
+	return next
+}
+
+// materialize stores a state on a stale or pruned node.
+// An open node is left alone. Effects are discarded.
+// Only the landing node is stored.
+func (l *StateList) materialize(i int) {
+	if i < 0 || i >= len(l.Nodes) {
+		return
+	}
+	n := &l.Nodes[i]
+	if n.Open || (n.State != nil && !n.Stale) {
+		return
+	}
+	prev := cloneState(l.Root)
+	start := 0
+	for j := i - 1; j >= 0; j-- {
+		a := &l.Nodes[j]
+		if a.Open {
+			continue
+		}
+		if a.State != nil && !a.Stale {
+			prev = cloneState(*a.State)
+			start = j + 1
 			break
 		}
 	}
-	b := e.Snapshots[si].Buf.Clone()
-	dot := e.Snapshots[si].Dot
-	e.Replay = &dot
-	defer func() { e.Replay = nil }()
-	for i := e.Snapshots[si].AfterIndex + 1; i <= n && i < len(e.Hist.Cmds); i++ {
-		ApplyCommand(b, e, e.Hist.Cmds[i].Text, true)
-	}
-	return b
-}
-
-// StateAtPreview is StateAt but with the given text substituted for the
-// command at index i (used for live edit preview). i must be < len(cmds).
-func (e *Engine) StateAtPreview(i int, text string) *Buffer {
-	saved := LastError
-	savedMsg := e.LastMsg
-	e.PreviewErr = ""
-	defer func() { LastError = saved; e.LastMsg = savedMsg }()
-	if i >= len(e.Hist.Cmds) {
-		// editing the fresh line: apply new text after all commands
-		b := e.StateAt(len(e.Hist.Cmds) - 1)
-		if strings.TrimSpace(text) != "" {
-			if err := ApplyCommand(b, e, text, true); err != nil {
-				e.PreviewErr = err.Error()
+	st := prev
+	var err error
+	for j := start; j <= i; j++ {
+		base := st
+		var e error
+		st, _, e = Apply(st, l.Nodes[j].Text)
+		if j != i {
+			continue
+		}
+		err = e
+		switch outerCmd(base, l.Nodes[j].Text) {
+		case '!':
+			if l.Nodes[j].ShellOut != "" {
+				st.Msg = l.Nodes[j].ShellOut
+			} else {
+				st.Msg = "not re-run"
 			}
+		case 'r', 'e', 'E':
+			st.Msg = "not re-read"
 		}
-		return b
 	}
-	si := 0
-	for j, s := range e.Snapshots {
-		if s.AfterIndex < i {
-			si = j
-		} else {
+	if err != nil {
+		l.Nodes[i].Err = err.Error()
+	} else {
+		l.Nodes[i].Err = ""
+	}
+	l.Nodes[i].State = statePtr(st)
+	l.Nodes[i].Stale = false
+}
+
+// editNode replaces a committed command and applies it, discarding effects.
+// Descendants are left stale. An unchanged text leaves the suffix alone.
+func (l *StateList) editNode(i int, text string) {
+	if i < 0 || i >= len(l.Nodes) {
+		return
+	}
+	if l.Nodes[i].Text == text && !l.Nodes[i].Stale && l.Nodes[i].State != nil {
+		return
+	}
+	l.markStale(i, text)
+	l.materialize(i)
+}
+
+// markStale drops stored state from i to the end and sets the text at i.
+func (l *StateList) markStale(i int, text string) {
+	l.Nodes[i].Text = text
+	l.Nodes[i].Open = false
+	for j := i; j < len(l.Nodes); j++ {
+		l.Nodes[j].Stale = true
+		l.Nodes[j].State = nil
+		l.Nodes[j].Pin = false
+		l.Nodes[j].ShellOut = ""
+	}
+}
+
+// spliceBlank inserts an empty node after i and moves the cursor onto it.
+func (l *StateList) spliceBlank(i int) {
+	rest := append([]Node(nil), l.Nodes[i+1:]...)
+	l.Nodes = append(l.Nodes[:i+1], append([]Node{{Stale: true}}, rest...)...)
+	l.Cursor = i + 1
+}
+
+// undo drops the last visible command and anything after it.
+// It returns false when there is nothing to drop.
+func (l *StateList) undo() bool {
+	cut := -1
+	for i := len(l.Nodes) - 1; i >= 0; i-- {
+		if !l.Nodes[i].Hidden {
+			cut = i
 			break
 		}
 	}
-	b := e.Snapshots[si].Buf.Clone()
-	for j := e.Snapshots[si].AfterIndex + 1; j < i; j++ {
-		ApplyCommand(b, e, e.Hist.Cmds[j].Text, true)
+	if cut < 0 {
+		return false
 	}
-	if strings.TrimSpace(text) != "" {
-		if err := ApplyCommand(b, e, text, true); err != nil {
-			e.PreviewErr = err.Error()
+	l.Nodes = l.Nodes[:cut]
+	l.Cursor = len(l.Nodes)
+	return true
+}
+
+// commitTail applies text to the tip, performs effects, and appends the node.
+// The returned bool is true when the editor should exit.
+func (l *StateList) commitTail(text string, hidden bool) bool {
+	node, quit := l.runTail(l.tipState(), text)
+	node.Hidden = hidden
+	l.Nodes = append(l.Nodes, node)
+	l.Cursor = len(l.Nodes)
+	return quit
+}
+
+// finishOpen performs an open node once and stores that state.
+// Later nodes are marked stale because this is the first real result.
+func (l *StateList) finishOpen(i int) bool {
+	if i < 0 || i >= len(l.Nodes) {
+		return false
+	}
+	hidden := l.Nodes[i].Hidden
+	node, quit := l.runTail(l.parentState(i), l.Nodes[i].Text)
+	node.Hidden = hidden
+	l.Nodes[i] = node
+	for j := i + 1; j < len(l.Nodes); j++ {
+		l.Nodes[j].Stale = true
+		l.Nodes[j].State = nil
+		l.Nodes[j].Pin = false
+		l.Nodes[j].ShellOut = ""
+	}
+	return quit
+}
+
+func (l *StateList) runTail(parent EditState, text string) (Node, bool) {
+	node := Node{Text: text}
+	next, effects, err := Apply(parent, text)
+	if err != nil {
+		if next.StickyErr == "" {
+			next.StickyErr = err.Error()
+		}
+		if next.Msg == "" {
+			next.Msg = next.StickyErr
+		}
+		node.Err = err.Error()
+		node.State = statePtr(next)
+		return node, false
+	}
+	letter := outerCmd(parent, text)
+	out := perform(next, effects, performOpts{
+		files: true,
+		shell: true,
+		topR:  letter == 'r',
+		topE:  letter == 'e' || letter == 'E',
+	})
+	node.ShellOut = out.shellOut
+	node.Pin = out.pinned
+	if out.err != nil {
+		node.Err = out.err.Error()
+		if out.state.StickyErr == "" {
+			out.state.StickyErr = out.err.Error()
+		}
+		if out.state.Msg == "" || out.state.Msg == next.Msg {
+			out.state.Msg = out.state.StickyErr
 		}
 	}
-	return b
-}
-
-// MaybeSnapshot records a snapshot every snapEvery commands. Called on the
-// live path: the live buffer and dot ARE the state after len(Cmds)-1.
-func (e *Engine) MaybeSnapshot() {
-	n := len(e.Hist.Cmds) - 1
-	last := e.Snapshots[len(e.Snapshots)-1].AfterIndex
-	if n-last >= e.snapEvery {
-		e.Snapshots = append(e.Snapshots, Snapshot{AfterIndex: n, Buf: e.StateAt(n), Dot: e.CurLine})
+	if out.savedSet {
+		l.Saved = append([]string(nil), out.savedLines...)
 	}
+	node.State = statePtr(out.state)
+	if out.err != nil || !out.hasQuit {
+		return node, false
+	}
+	return node, l.honorQuit(node.State, out.quit, out.wrote)
 }
 
-// Error message from the last command, shown in the status area.
-var LastError string
+func (l *StateList) honorQuit(st *EditState, class QuitClass, wrote bool) bool {
+	switch class {
+	case QuitForce:
+		return true
+	case QuitAfterWrite:
+		return wrote
+	case QuitWarn:
+		if st != nil && !sameLines(st.Lines, l.Saved) && !l.WarnedQuit {
+			l.WarnedQuit = true
+			const msg = "warning: buffer modified (use Q to force); q again to quit"
+			st.Msg = msg
+			st.StickyErr = msg
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// modified reports whether the lines on screen differ from the last load or write.
+func (l *StateList) modified(lines []string) bool {
+	return !sameLines(lines, l.Saved)
+}

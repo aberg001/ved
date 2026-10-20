@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"golang.org/x/sys/unix"
 	"os"
-	"path/filepath"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -18,7 +18,7 @@ const (
 
 type UI struct {
 	screen tcell.Screen
-	eng    *Engine
+	list   *StateList
 	syn    *SyntaxDB
 	// edit state: the pending command being edited, possibly multi-line
 	editLines []string
@@ -130,23 +130,23 @@ func main() {
 			filename = args[i]
 		}
 	}
-	buf := NewBuffer()
+	var lines []string
 	if filename != "" {
 		if data, err := os.ReadFile(filename); err == nil {
 			t := strings.TrimRight(string(data), "\n")
 			if t != "" {
-				buf.Lines = strings.Split(t, "\n")
+				lines = strings.Split(t, "\n")
 			}
 		}
 	}
-	eng := NewEngine(filename, buf)
+	list := NewList(filename, lines)
 
 	// Execute an -e command file as though its lines were typed at the end
 	// of the command history. If it doesn't end with q, the commands stay
 	// in the history and the interactive session continues.
 	if execFile != "" {
 		syn := LoadSyntaxDB(syntaxConf)
-		ui := &UI{eng: eng, syn: syn, editLines: []string{""}}
+		ui := &UI{list: list, syn: syn, editLines: []string{""}}
 		data, err := os.ReadFile(execFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ved: %v\n", err)
@@ -157,12 +157,11 @@ func main() {
 			ui.editRow, ui.editCol = 0, len(line)
 			ui.commit()
 			if ui.quit {
-				eng.QuitRequested = true
 				fmt.Fprintln(os.Stderr, "ved: done")
 				os.Exit(0)
 			}
-			if LastError != "" {
-				fmt.Fprintf(os.Stderr, "ved: %s: %s\n", line, LastError)
+			if msg := ui.startupErr(); msg != "" {
+				fmt.Fprintf(os.Stderr, "ved: %s: %s\n", line, msg)
 			}
 		}
 	}
@@ -180,7 +179,7 @@ func main() {
 	}
 	defer screen.Fini()
 
-	ui := &UI{screen: screen, eng: eng, syn: syn, editLines: []string{""}}
+	ui := &UI{screen: screen, list: list, syn: syn, editLines: []string{""}}
 
 	// Execute ~/.vedrc lines silently at startup: commands apply (settings
 	// like :set nu take effect) but are marked Hidden so they never show in
@@ -335,12 +334,10 @@ func (u *UI) handleKey(ev *tcell.EventKey) {
 			// moving up out of the append edit: fold the in-progress line into
 			// the collecting command so un-committed typing is not lost
 			if text := u.currentEdit(); strings.TrimSpace(text) != "" {
-				u.eng.Hist.Cmds[u.appendIdx].Text += "\n" + text
+				u.list.Nodes[u.appendIdx].Text += "\n" + text
 			}
-			// then open the collecting command (which now holds the whole
-			// body typed so far) for editing
-			u.historyUp()
 			u.appendMode = false
+			u.historyUp()
 			u.editingBody = true
 			u.editRow = len(u.editLines) - 1
 			if u.editRow < 0 {
@@ -348,17 +345,22 @@ func (u *UI) handleKey(ev *tcell.EventKey) {
 			}
 			u.editCol = len([]rune(u.editLines[u.editRow]))
 		} else {
+			if u.list.Cursor < len(u.list.Nodes) {
+				u.commitEditOnLeave(u.list.Cursor)
+				u.editingBody = false
+			}
 			u.historyUp()
 		}
 	case tcell.KeyCtrlN, tcell.KeyDown:
-		if u.editingBody {
-			// Down leaves body editing: save the text and return to command mode
-			u.editingBody = false
-		}
 		if u.editRow < len(u.editLines)-1 {
+			// still inside this command; keep editingBody
 			u.editRow++
 			u.editCol = len([]rune(u.editLines[u.editRow]))
 		} else {
+			if u.list.Cursor < len(u.list.Nodes) {
+				u.commitEditOnLeave(u.list.Cursor)
+				u.editingBody = false
+			}
 			u.historyDown()
 		}
 	case tcell.KeyCtrlY:
@@ -444,19 +446,7 @@ func (u *UI) handleKey(ev *tcell.EventKey) {
 		if u.editingBody {
 			line := u.editLines[u.editRow]
 			if strings.TrimSpace(line) == "." {
-				// lone "." terminates the body: drop it, then commit
-				if u.editRow > 0 {
-					u.editLines = u.editLines[:u.editRow]
-					u.editRow--
-					u.editCol = len([]rune(u.editLines[u.editRow]))
-				} else {
-					u.editLines = u.editLines[1:]
-				}
-				if len(u.editLines) == 0 {
-					u.editLines = []string{""}
-				}
-				u.editingBody = false
-				u.commit()
+				u.closeBody()
 				return
 			}
 			// insert a line break at the cursor, like collect mode
@@ -473,56 +463,120 @@ func (u *UI) handleKey(ev *tcell.EventKey) {
 	}
 }
 
-// historyUp moves the edit cursor to the previous command in history.
-func (u *UI) historyUp() {
-	eng := u.eng
-	h := &eng.Hist
-	for h.Cursor > 0 && h.Cmds[h.Cursor-1].Hidden {
-		h.Cursor--
+// closeBody drops the lone "." and either performs an open node or
+// edits an already-performed body command. It does not splice a blank.
+func (u *UI) closeBody() {
+	if u.editRow > 0 {
+		u.editLines = u.editLines[:u.editRow]
+	} else if len(u.editLines) > 0 {
+		u.editLines = u.editLines[1:]
 	}
-	if h.Cursor == 0 {
+	if len(u.editLines) == 0 {
+		u.editLines = []string{""}
+	}
+	i := u.list.Cursor
+	if i < 0 || i >= len(u.list.Nodes) {
+		u.editingBody = false
 		return
 	}
-	h.Cursor--
+	text := u.currentEdit()
+	if u.list.Nodes[i].Open {
+		u.list.Nodes[i].Text = text
+		quit := u.list.finishOpen(i)
+		u.appendMode = false
+		u.editingBody = false
+		u.list.Cursor = len(u.list.Nodes)
+		u.resetEdit()
+		u.quit = quit
+		return
+	}
+	u.list.editNode(i, text)
+	u.editingBody = false
 	u.loadCurrent()
 }
 
-// historyDown moves the edit cursor to the next command (redo direction).
-func (u *UI) historyDown() {
-	eng := u.eng
-	h := &eng.Hist
-	if h.Cursor >= len(h.Cmds) {
+// historyUp moves the edit cursor to the previous visible command.
+func (u *UI) historyUp() {
+	l := u.list
+	for l.Cursor > 0 && l.Nodes[l.Cursor-1].Hidden {
+		l.Cursor--
+	}
+	if l.Cursor == 0 {
 		return
 	}
-	// if the current command text was modified, save it first
-	h.Cmds[h.Cursor].Text = u.currentEdit()
-	h.Cursor++
-	for h.Cursor < len(h.Cmds) && h.Cmds[h.Cursor].Hidden {
-		h.Cursor++
+	l.Cursor--
+	u.loadCurrent()
+}
+
+// historyDown moves the edit cursor to the next visible command.
+// The caller has already stored an edit of the node being left.
+func (u *UI) historyDown() {
+	l := u.list
+	if l.Cursor >= len(l.Nodes) {
+		return
 	}
-	if h.Cursor == len(h.Cmds) {
-		u.editLines = []string{""}
-		u.editRow = 0
-		u.editCol = 0
+	l.Cursor++
+	for l.Cursor < len(l.Nodes) && l.Nodes[l.Cursor].Hidden {
+		l.Cursor++
+	}
+	if l.Cursor == len(l.Nodes) {
+		u.resetEdit()
 	} else {
 		u.loadCurrent()
 	}
 }
 
-// loadCurrent puts the command at the history cursor into the editor.
+// loadCurrent puts the command at the cursor into the editor.
 func (u *UI) loadCurrent() {
-	eng := u.eng
-	h := &eng.Hist
-	if h.Cursor < len(h.Cmds) {
-		u.editLines = strings.Split(h.Cmds[h.Cursor].Text, "\n")
+	l := u.list
+	if l.Cursor < len(l.Nodes) {
+		u.editLines = strings.Split(l.Nodes[l.Cursor].Text, "\n")
 		if len(u.editLines) == 0 {
 			u.editLines = []string{""}
 		}
-		// editing a body command (a/i/c): Enter inserts lines, Down exits
-		u.editingBody = cmdTakesBody(u.editLines[0])
+		u.editingBody = l.Nodes[l.Cursor].Open || cmdTakesBody(u.editLines[0])
 		u.editRow = len(u.editLines) - 1
 		u.editCol = len([]rune(u.editLines[u.editRow]))
 	}
+}
+
+func (u *UI) resetEdit() {
+	u.editLines = []string{""}
+	u.editRow = 0
+	u.editCol = 0
+}
+
+// commitEditOnLeave stores a change to node i when the cursor leaves it.
+// An open node keeps its text and is not performed.
+func (u *UI) commitEditOnLeave(i int) {
+	if i < 0 || i >= len(u.list.Nodes) {
+		return
+	}
+	text := u.currentEdit()
+	n := &u.list.Nodes[i]
+	if n.Open {
+		if text != n.Text {
+			n.Text = text
+		}
+		return
+	}
+	if text != n.Text {
+		u.list.editNode(i, text)
+	}
+}
+
+// startupErr is the sticky or node error from the latest stored state.
+func (u *UI) startupErr() string {
+	for i := len(u.list.Nodes) - 1; i >= 0; i-- {
+		n := u.list.Nodes[i]
+		if n.Err != "" {
+			return n.Err
+		}
+		if n.State != nil && n.State.StickyErr != "" {
+			return n.State.StickyErr
+		}
+	}
+	return ""
 }
 
 // commit handles Enter on the pending command.
@@ -571,201 +625,128 @@ func cmdTakesBody(text string) bool {
 }
 
 func (u *UI) commit() {
-	eng := u.eng
-	h := &eng.Hist
 	text := u.currentEdit()
+	trimmed := strings.TrimSpace(text)
 
-	// live-only undo: pop the last non-hidden command from the timeline.
-	// Replay then recomputes the buffer without it. Never stored in history,
-	// so replay never sees a 'u' command.
-	if strings.TrimSpace(text) == "u" && h.Cursor == len(h.Cmds) && len(h.Cmds) > 0 {
-		for i := len(h.Cmds) - 1; i >= 0; i-- {
-			if !h.Cmds[i].Hidden {
-				h.Cmds = h.Cmds[:i]
-				h.Cursor = len(h.Cmds)
-				break
-			}
-		}
-		u.editLines = []string{""}
-		u.editRow, u.editCol = 0, 0
-		u.recomputeModified()
-		eng.MaybeSnapshot()
-		eng.LastMsg = ""
+	// u pops the last visible command wherever the cursor sits. It is not stored.
+	if trimmed == "u" {
+		u.doUndo()
 		return
 	}
 
-	// append mode: fold the line into the collecting command body
 	if u.appendMode {
-		if strings.TrimSpace(text) == "." {
+		if trimmed == "." {
+			quit := u.list.finishOpen(u.appendIdx)
 			u.appendMode = false
-			u.recomputeModified()
-			eng.MaybeSnapshot()
-			u.editLines = []string{""}
-			u.editRow, u.editCol = 0, 0
-			h.Cursor = u.appendIdx + 1
+			u.editingBody = false
+			u.list.Cursor = len(u.list.Nodes)
+			u.resetEdit()
+			u.quit = quit
 			return
 		}
-		c := &h.Cmds[u.appendIdx]
-		c.Text += "\n" + text
-		// move cursor to just after the collecting command; stay in append
-		h.Cursor = u.appendIdx + 1
-		u.editLines = []string{""}
-		u.editRow, u.editCol = 0, 0
+		u.list.Nodes[u.appendIdx].Text += "\n" + text
+		u.list.Cursor = u.appendIdx + 1
+		u.resetEdit()
 		return
 	}
 
-	if h.Cursor < len(h.Cmds) {
-		// editing an existing command: replace it, then insert a fresh
-		// command line below it (pushing the rest down), like Enter in a
-		// normal text editor.
-		h.Cmds[h.Cursor].Text = text
-		histCmds := append(h.Cmds[:h.Cursor+1:h.Cursor+1], Command{})
-		histCmds = append(histCmds, h.Cmds[h.Cursor+1:]...)
-		h.Cmds = histCmds
-		h.Cursor++
-	} else {
-		// appending at the end
-		if strings.TrimSpace(text) == "" {
+	if u.list.Cursor < len(u.list.Nodes) {
+		if cmdTakesBody(text) {
+			// A finished node turning into a body is an edit, not a first commit.
+			u.list.markStale(u.list.Cursor, text)
+			u.editingBody = true
 			return
 		}
-		// a lone "." at the command prompt is a no-op in ed
-		if strings.TrimSpace(text) == "." {
-			return
-		}
-		c := Command{Text: text, Hidden: u.quiet}
-		h.Cmds = append(h.Cmds, c)
-		h.Cursor = len(h.Cmds)
+		u.list.markStale(u.list.Cursor, text)
+		u.list.spliceBlank(u.list.Cursor)
+		u.editingBody = false
+		u.resetEdit()
+		return
 	}
-	wasBodyEdit := u.editingBody
-	u.editingBody = false
-	// if this command consumes a body, enter append mode so subsequent
-	// lines are folded in until "." (only for freshly appended commands,
-	// not spliced edits of existing body commands)
-	if u.appendIdx = h.Cursor - 1; !wasBodyEdit && h.Cursor == len(h.Cmds) && cmdTakesBody(text) {
+
+	if trimmed == "" || trimmed == "." {
+		return
+	}
+	if cmdTakesBody(text) {
+		u.list.Nodes = append(u.list.Nodes, Node{Text: text, Hidden: u.quiet, Open: true})
+		u.appendIdx = len(u.list.Nodes) - 1
+		u.list.Cursor = len(u.list.Nodes)
 		u.appendMode = true
-		u.editLines = []string{""}
-		u.editRow, u.editCol = 0, 0
+		u.resetEdit()
 		return
 	}
-
-	// recompute modified flag: run the timeline with file effects allowed
-	u.recomputeModified()
-	eng.MaybeSnapshot()
-	// engine-level quit (wq) takes effect immediately
-	if eng.QuitRequested {
-		u.quit = true
-		return
-	}
-	// live quit semantics, like ed: plain q warns once on a modified buffer
-	t := strings.TrimSpace(text)
-	if t == "Q" || t == "Q!" || t == "q!" {
-		u.quit = true
-		return
-	}
-	if t == "q" {
-		if eng.Modified && !eng.WarnedQuit {
-			eng.WarnedQuit = true
-			LastError = "warning: buffer modified (use Q to force); q again to quit"
-			eng.LastMsg = LastError
-			u.editLines = []string{""}
-			u.editRow, u.editCol = 0, 0
-			return
-		}
-		u.quit = true
-		return
-	}
-	// fresh editing line below the committed command
-	u.editLines = []string{""}
-	u.editRow = 0
-	u.editCol = 0
+	u.quit = u.list.commitTail(text, u.quiet)
+	u.resetEdit()
 }
 
-// foldBodyEntries joins a body-taking command's following history entries
-// into one multi-line text, stopping at the terminating ".". Live storage
-// keeps one entry per line, but ApplyCommand wants the whole form. Returns
-// the folded text and the next index to resume at (i+1 when no folding).
-func foldBodyEntries(cmds []Command, i int) (string, int) {
-	text := cmds[i].Text
-	if !cmdTakesBody(text) || strings.Contains(text, "\n") {
-		return text, i + 1
-	}
-	for i+1 < len(cmds) {
-		i++
-		text += "\n" + cmds[i].Text
-		if strings.TrimSpace(cmds[i].Text) == "." {
-			break
-		}
-	}
-	return text, i + 1
+func (u *UI) doUndo() {
+	u.list.undo()
+	u.appendMode = false
+	u.editingBody = false
+	u.appendIdx = 0
+	u.resetEdit()
 }
 
-// recomputeModified replays the timeline from Base, honoring w/e/r effects,
-// to keep the Modified flag honest.
-func (u *UI) recomputeModified() {
-	eng := u.eng
-	warned := eng.WarnedQuit // live warned state; replay must not clobber it
-	eng.WarnedQuit = false
-	mod := false
-	b := eng.Base.Clone()
-	// start from the same current-line state a live session would have:
-	// last line of the file, like ed at startup.
-	eng.CurLine = len(b.Lines)
-	eng.QuitRequested = false
-	for i := 0; i < len(eng.Hist.Cmds); i++ {
-		c := eng.Hist.Cmds[i]
-		text, next := foldBodyEntries(eng.Hist.Cmds, i)
-		i = next - 1
-		// q/Q have no buffer effect; quit semantics are handled at the
-		// live commit layer, not during the modified-flag replay.
-		t := strings.TrimSpace(c.Text)
-		if t == "q" || t == "Q" || t == "q!" || t == "Q!" {
-			continue
-		}
-		before := b.Clone()
-		ApplyCommand(b, eng, text, false)
-		if LastError != "" {
-			eng.LastMsg = LastError
-		} else if strings.HasPrefix(strings.TrimSpace(c.Text), "s") ||
-			strings.HasPrefix(strings.TrimSpace(c.Text), "d") {
-			eng.LastMsg = ""
-		}
-		// m/t keep their "moved/copied X after Y" message
-		if !buffersEqual(b, before) {
-			mod = true
-		}
-		if strings.HasPrefix(strings.TrimSpace(c.Text), "w") ||
-			strings.HasPrefix(strings.TrimSpace(c.Text), "e") {
-			mod = false
-		}
-		if eng.QuitRequested {
-			break
-		}
-	}
-	eng.Modified = mod
-	eng.WarnedQuit = warned
+// paneView is the buffer on screen and the parent it is diffed against.
+type paneView struct {
+	shown      EditState
+	parent     EditState
+	previewErr string
+	nodeErr    string
+	differ     bool
 }
 
-// previewBuffer returns the buffer to display in the top pane.
-func (u *UI) previewBuffer() (*Buffer, *Buffer) {
-	// returns (preview, diffBase).
-	// preview = replay of history up to the cursor with the current edit applied.
-	// base    = the current buffer (state after every committed command), so the
-	// diff shows what re-applying the edited command would change.
-	eng := u.eng
-	h := &eng.Hist
-	base := eng.StateAt(len(h.Cmds))
+func (u *UI) paneView() paneView {
+	l := u.list
 	edit := u.currentEdit()
-	preview := eng.StateAtPreview(h.Cursor, edit)
-	if u.appendMode && u.appendIdx < len(h.Cmds) && u.appendIdx == h.Cursor {
-		// Up-into-command: edit already holds the full collecting command
-		preview = eng.StateAtPreview(h.Cursor, edit)
-	} else if u.appendMode && u.appendIdx < len(h.Cmds) && strings.TrimSpace(edit) != "" {
-		// typing a fresh body line: fold it into the collecting command and
-		// substitute at that command's index, so the committed part of the
-		// body is not replayed twice (which showed the line twice)
-		preview = eng.StateAtPreview(u.appendIdx, h.Cmds[u.appendIdx].Text+"\n"+edit)
+
+	if u.appendMode && u.appendIdx >= 0 && u.appendIdx < len(l.Nodes) {
+		parent := l.parentState(u.appendIdx)
+		text := l.Nodes[u.appendIdx].Text
+		differ := strings.TrimSpace(edit) != ""
+		if differ {
+			text += "\n" + edit
+		}
+		next, _, err := Apply(parent, text)
+		verr := ""
+		if differ && err != nil {
+			verr = err.Error()
+		}
+		return paneView{shown: next, parent: parent, previewErr: verr, differ: differ}
 	}
-	return preview, base
+
+	if l.Cursor >= len(l.Nodes) {
+		if strings.TrimSpace(edit) == "" || strings.TrimSpace(edit) == "." {
+			shown, parent := l.emptyPromptPair()
+			return paneView{shown: shown, parent: parent}
+		}
+		tip := l.tipState()
+		next, _, err := Apply(tip, edit)
+		verr := ""
+		if err != nil {
+			verr = err.Error()
+		}
+		return paneView{shown: next, parent: tip, previewErr: verr, differ: true}
+	}
+
+	i := l.Cursor
+	parent := l.parentState(i)
+	n := l.Nodes[i]
+	if n.Open || edit != n.Text {
+		next, _, err := Apply(parent, edit)
+		differ := edit != n.Text
+		verr := ""
+		if differ && err != nil {
+			verr = err.Error()
+		}
+		return paneView{shown: next, parent: parent, previewErr: verr, differ: differ}
+	}
+	l.materialize(i)
+	shown := cloneState(l.Root)
+	if l.Nodes[i].State != nil {
+		shown = cloneState(*l.Nodes[i].State)
+	}
+	return paneView{shown: shown, parent: parent, nodeErr: l.Nodes[i].Err}
 }
 
 // rline is one rendered row in the top pane.
@@ -782,8 +763,11 @@ type rline struct {
 // parts left plain.
 func (u *UI) editIsSub() bool {
 	e := u.currentEdit()
-	if u.appendMode && u.appendIdx < len(u.eng.Hist.Cmds) {
-		e = u.eng.Hist.Cmds[u.appendIdx].Text + "\n" + e
+	if u.appendMode && u.appendIdx < len(u.list.Nodes) {
+		e = u.list.Nodes[u.appendIdx].Text + "\n" + e
+	}
+	if strings.TrimSpace(e) == "" && u.list.Cursor == len(u.list.Nodes) && len(u.list.Nodes) > 0 {
+		e = u.list.Nodes[len(u.list.Nodes)-1].Text
 	}
 	if len(e) < 2 || e[0] != 's' {
 		return false
@@ -855,14 +839,16 @@ func (u *UI) draw() {
 	statusRow := h - 1 - cmdPaneHeight(h)
 	topRows := statusRow
 
-	eng := u.eng
-	preview, base := u.previewBuffer()
+	view := u.paneView()
+	preview := &Buffer{Lines: view.shown.Lines}
+	base := &Buffer{Lines: view.parent.Lines}
+	dot := view.shown.Dot
 	vedlog(fmt.Sprintf("draw: previewLines=%d curLine=%d cursor=%d cmds=%d lastMsg=%q perr=%q edit=%q",
-		preview.NumLines(), eng.CurLine, eng.Hist.Cursor, len(eng.Hist.Cmds), eng.LastMsg, eng.PreviewErr, u.currentEdit()))
+		preview.NumLines(), dot, u.list.Cursor, len(u.list.Nodes), view.shown.Msg, view.previewErr, u.currentEdit()))
 
 	// Build the render list: merged diff view.
 	var rows []rline
-	syn := u.syn.For(eng.Filename)
+	syn := u.syn.For(view.shown.Filename)
 	changes := DiffLine(base.Lines, preview.Lines)
 	ci := 0
 	oi, ni := 0, 0
@@ -898,8 +884,8 @@ func (u *UI) draw() {
 	}
 	// vertical scroll: keep current line visible
 	viewTop := 0
-	if eng.CurLine > 0 {
-		viewTop = eng.CurLine - topRows/2
+	if dot > 0 {
+		viewTop = dot - topRows/2
 		if viewTop < 0 {
 			viewTop = 0
 		}
@@ -913,10 +899,10 @@ func (u *UI) draw() {
 	// If the current command was an m/t, recolor what actually moved/copied
 	// instead of showing the generic (often misleading) delete/insert pair.
 	if len(changes) > 0 {
-		overlayMove(rows, eng.LastMove)
+		overlayMove(rows, view.shown.Move)
 	}
 	numW := 0
-	if eng.ShowNumbers {
+	if view.shown.ShowNumbers {
 		numW = len(fmt.Sprint(len(rows)+1)) + 2 // gutter width: number + two spaces
 	}
 	// dot highlight style: subtle background for the current line
@@ -927,7 +913,7 @@ func (u *UI) draw() {
 			break
 		}
 		rl := rows[idx]
-		isDot := rl.lineNum == eng.CurLine && eng.CurLine > 0
+		isDot := rl.lineNum == dot && dot > 0
 		numSt := tcell.StyleDefault.Foreground(tcell.ColorSteelBlue)
 		var bodySt tcell.Style
 		switch rl.kind {
@@ -956,7 +942,7 @@ func (u *UI) draw() {
 			bodySt = bodySt.Background(dotBg)
 		}
 		gutter := ""
-		if eng.ShowNumbers {
+		if view.shown.ShowNumbers {
 			n := fmt.Sprintf("%*d", numW-2, rl.lineNum)
 			gutter = n + "  "
 		}
@@ -999,25 +985,21 @@ func (u *UI) draw() {
 		// empty buffer
 	}
 
-	// status line; red when showing an error/warning (LastMsg mirrors LastError)
-	statusSt := tcell.StyleDefault.Background(tcell.ColorDarkBlue).Foreground(tcell.ColorWhite)
-	if eng.LastMsg != "" && eng.LastMsg == LastError {
-		statusSt = tcell.StyleDefault.Background(tcell.ColorDarkRed).Foreground(tcell.ColorWhite).Bold(true)
-	}
-	// while a command is being edited, the status shows the live preview
-	// error, or hides any stale error from a previous keystroke
-	editing := u.currentEdit() != ""
-	if editing && eng.PreviewErr != "" {
-		statusSt = tcell.StyleDefault.Background(tcell.ColorDarkRed).Foreground(tcell.ColorWhite).Bold(true)
-	}
 	status := fmt.Sprintf(" %s%s | %d lines, %d words, %d chars | cmd %d/%d",
-		eng.Filename, modMark(eng.Modified), preview.NumLines(), preview.WordCount(),
-		preview.CharCount(), u.eng.Hist.Cursor, len(u.eng.Hist.Cmds))
+		view.shown.Filename, modMark(u.list.modified(view.shown.Lines)), preview.NumLines(), preview.WordCount(),
+		preview.CharCount(), u.list.Cursor, len(u.list.Nodes))
 	switch {
-	case editing && eng.PreviewErr != "":
-		status = " " + eng.PreviewErr
-	case eng.LastMsg != "":
-		status = " " + eng.LastMsg
+	case view.differ && view.previewErr != "":
+		status = " " + view.previewErr
+	case view.shown.Msg != "":
+		status = " " + view.shown.Msg
+	}
+	statusSt := tcell.StyleDefault.Background(tcell.ColorDarkBlue).Foreground(tcell.ColorWhite)
+	red := (view.differ && view.previewErr != "") ||
+		(view.shown.StickyErr != "" && strings.TrimSpace(status) == view.shown.StickyErr) ||
+		(!view.differ && view.nodeErr != "")
+	if red {
+		statusSt = tcell.StyleDefault.Background(tcell.ColorDarkRed).Foreground(tcell.ColorWhite).Bold(true)
 	}
 	if r := []rune(status); len(r) > w {
 		status = string(r[:w])
@@ -1067,8 +1049,8 @@ func cmdPaneHeight(total int) int {
 // drawCmdPane renders the command history with the editing cursor line.
 func (u *UI) drawCmdPane(top, height, width int) {
 	s := u.screen
-	eng := u.eng
-	h := &eng.Hist
+	nodes := u.list.Nodes
+	cursor := u.list.Cursor
 	// Build display rows: each history command is one or more lines; the
 	// current edit occupies its position.
 	type prow struct {
@@ -1080,26 +1062,26 @@ func (u *UI) drawCmdPane(top, height, width int) {
 	// editing cursor row (set while building the current command's rows)
 	editCursorRow := -1
 	num := 0 // visible command number (hidden rc commands don't count)
-	for i := 0; i <= len(h.Cmds); i++ {
-		if i < len(h.Cmds) && h.Cmds[i].Hidden && i != h.Cursor {
+	for i := 0; i <= len(nodes); i++ {
+		if i < len(nodes) && nodes[i].Hidden && i != cursor {
 			continue
 		}
-		if i < len(h.Cmds) {
+		if i < len(nodes) {
 			num++
 		}
-		if i == h.Cursor {
+		if i == cursor {
 			// the command being edited (or the prompt) renders at its position
-			if u.appendMode && u.appendIdx == h.Cursor-1 && h.Cursor-1 < len(h.Cmds) {
+			if u.appendMode && u.appendIdx == cursor-1 && cursor-1 < len(nodes) {
 				// collecting: stored body (minus first line) shown above,
 				// the first line comes as part of editLines[0]
-				bodyLines := strings.Split(h.Cmds[h.Cursor-1].Text, "\n")[1:]
+				bodyLines := strings.Split(nodes[cursor-1].Text, "\n")[1:]
 				for _, l := range bodyLines {
 					rows = append(rows, prow{text: "  > " + l, current: true, body: true})
 				}
 			}
 			for j, l := range u.editLines {
 				n := num
-				if i == len(h.Cmds) {
+				if i == len(nodes) {
 					n = num + 1 // prompt shows the next command's number
 				}
 				p := fmt.Sprintf("%3d ", n)
@@ -1114,10 +1096,10 @@ func (u *UI) drawCmdPane(top, height, width int) {
 			}
 			continue
 		}
-		if i == len(h.Cmds) {
+		if i == len(nodes) {
 			break
 		}
-		c := h.Cmds[i]
+		c := nodes[i]
 		if u.appendMode && i == u.appendIdx {
 			// the collecting command's body is rendered by the append block
 			// below; only show its first line here.
@@ -1205,17 +1187,4 @@ func drawText(s tcell.Screen, x, y, maxw int, text string, st tcell.Style) {
 		}
 		s.SetContent(x+i, y, r, nil, st)
 	}
-}
-
-// buffersEqual compares two buffers line by line.
-func buffersEqual(a, b *Buffer) bool {
-	if a.NumLines() != b.NumLines() {
-		return false
-	}
-	for i := range a.Lines {
-		if a.Lines[i] != b.Lines[i] {
-			return false
-		}
-	}
-	return true
 }
