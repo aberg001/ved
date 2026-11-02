@@ -487,6 +487,7 @@ func (u *UI) closeBody() {
 		u.editingBody = false
 		u.list.Cursor = len(u.list.Nodes)
 		u.resetEdit()
+		u.list.afterMove(true)
 		u.quit = quit
 		return
 	}
@@ -506,6 +507,7 @@ func (u *UI) historyUp() {
 	}
 	l.Cursor--
 	u.loadCurrent()
+	l.afterMove(false)
 }
 
 // historyDown moves the edit cursor to the next visible command.
@@ -521,8 +523,10 @@ func (u *UI) historyDown() {
 	}
 	if l.Cursor == len(l.Nodes) {
 		u.resetEdit()
+		l.afterMove(true)
 	} else {
 		u.loadCurrent()
+		l.afterMove(false)
 	}
 }
 
@@ -641,6 +645,7 @@ func (u *UI) commit() {
 			u.editingBody = false
 			u.list.Cursor = len(u.list.Nodes)
 			u.resetEdit()
+			u.list.afterMove(true)
 			u.quit = quit
 			return
 		}
@@ -677,6 +682,7 @@ func (u *UI) commit() {
 	}
 	u.quit = u.list.commitTail(text, u.quiet)
 	u.resetEdit()
+	u.list.afterMove(true)
 }
 
 func (u *UI) doUndo() {
@@ -685,6 +691,7 @@ func (u *UI) doUndo() {
 	u.editingBody = false
 	u.appendIdx = 0
 	u.resetEdit()
+	u.list.afterMove(true)
 }
 
 // paneView is the buffer on screen and the parent it is diffed against.

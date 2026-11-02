@@ -1,5 +1,11 @@
 package main
 
+import "fmt"
+
+// retainEvery is how often a node keeps its state when nothing else
+// exempts it. It matches the old snapshot interval.
+const retainEvery = 16
+
 // MoveInfo is the block an m or t command moved or copied.
 // L1 and L2 are the 1-based source range in the pre-command buffer.
 // Dest is the line the block was inserted after, in those same coordinates.
@@ -58,8 +64,9 @@ type Effect struct {
 	Replace bool
 }
 
-// Node is one command and, once committed, the state it produced.
-// A node is pruned when State == nil && !Stale && !Open. PR 2 does not prune.
+// Node is one command and, when retained, the state it produced.
+// A node is pruned when State == nil && !Stale && !Open.
+// Text and ShellOut are never dropped. Pin and Open keep State.
 type Node struct {
 	Text     string
 	Hidden   bool
@@ -163,8 +170,10 @@ func (l *StateList) materialize(i int) {
 	}
 	n := &l.Nodes[i]
 	if n.Open || (n.State != nil && !n.Stale) {
+		vedlog(fmt.Sprintf("materialize: i=%d retained=%t open=%t gap=0", i, n.State != nil && !n.Stale, n.Open))
 		return
 	}
+	pruned := !n.Stale
 	prev := cloneState(l.Root)
 	start := 0
 	for j := i - 1; j >= 0; j-- {
@@ -177,6 +186,11 @@ func (l *StateList) materialize(i int) {
 			start = j + 1
 			break
 		}
+	}
+	gap := i - start + 1
+	vedlog(fmt.Sprintf("materialize: i=%d retained=false gap=%d", i, gap))
+	if pruned && gap > retainEvery {
+		vedlog(fmt.Sprintf("materialize: i=%d gap %d exceeds %d on a non-stale node", i, gap, retainEvery))
 	}
 	st := prev
 	var err error
@@ -238,6 +252,60 @@ func (l *StateList) spliceBlank(i int) {
 	rest := append([]Node(nil), l.Nodes[i+1:]...)
 	l.Nodes = append(l.Nodes[:i+1], append([]Node{{Stale: true}}, rest...)...)
 	l.Cursor = i + 1
+}
+
+// prune drops State on every node outside the exempt set.
+// emptyPrompt is true when the cursor is the fresh line and the edit
+// buffer is empty, which is the case that keeps Nodes[len-2].
+// Text, Hidden, ShellOut, Pin, and Open are left in place.
+func (l *StateList) prune(emptyPrompt bool) {
+	n := len(l.Nodes)
+	if n == 0 {
+		return
+	}
+	keep := make([]bool, n)
+	keep[n-1] = true
+	if l.Cursor < n {
+		keep[l.Cursor] = true
+		if l.Cursor > 0 {
+			keep[l.Cursor-1] = true
+		}
+		if l.Cursor+1 < n {
+			keep[l.Cursor+1] = true
+		}
+	} else if emptyPrompt && n >= 2 {
+		keep[n-2] = true
+	}
+	for i := range l.Nodes {
+		if l.Nodes[i].Pin || l.Nodes[i].Open || i%retainEvery == 0 {
+			keep[i] = true
+		}
+		if !keep[i] {
+			l.Nodes[i].State = nil
+		}
+	}
+}
+
+// afterMove materializes the shown node and the diff parent, then prunes.
+// Call it after the cursor has moved, or after a tail commit once the
+// edit buffer is empty. emptyPrompt matches prune.
+func (l *StateList) afterMove(emptyPrompt bool) {
+	n := len(l.Nodes)
+	if l.Cursor < n {
+		l.materialize(l.Cursor)
+		if l.Cursor > 0 {
+			l.materialize(l.Cursor - 1)
+		}
+		l.prune(false)
+		return
+	}
+	if n > 0 {
+		l.materialize(n - 1)
+	}
+	if emptyPrompt && n > 1 {
+		l.materialize(n - 2)
+	}
+	l.prune(emptyPrompt)
 }
 
 // undo drops the last visible command and anything after it.
