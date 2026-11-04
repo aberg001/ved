@@ -434,7 +434,7 @@ var helpTopics = map[string]string{
 	"Q":    "Q — quit unconditionally, even if the buffer is modified",
 	".":    ". — address: the current line (dot); typed alone, prints it",
 	"$":    "$ — address: the last line of the buffer",
-	"set":  ":set nu|nonu|lightmode|darkmode — toggle numbers or color theme",
+	"set":  ":set nu|nonu|wordwrap|nowrap|lightmode|darkmode — numbers, line wrap, or color theme",
 	"help": ":help [cmd] — show usage for cmd; no arg lists all commands",
 	"g":    "[addr] g/pat/cmd — run cmd on lines matching pat (default: whole buffer)",
 	"v":    "[addr] v/pat/cmd — run cmd on lines NOT matching pat",

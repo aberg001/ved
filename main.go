@@ -889,20 +889,6 @@ func (u *UI) draw() {
 			ni++
 		}
 	}
-	// vertical scroll: keep current line visible
-	viewTop := 0
-	if dot > 0 {
-		viewTop = dot - topRows/2
-		if viewTop < 0 {
-			viewTop = 0
-		}
-	}
-	if viewTop > len(rows)-topRows {
-		viewTop = len(rows) - topRows
-	}
-	if viewTop < 0 {
-		viewTop = 0
-	}
 	// If the current command was an m/t, recolor what actually moved/copied
 	// instead of showing the generic (often misleading) delete/insert pair.
 	if len(changes) > 0 {
@@ -910,20 +896,75 @@ func (u *UI) draw() {
 	}
 	numW := 0
 	if view.shown.ShowNumbers {
-		numW = len(fmt.Sprint(len(rows)+1)) + 2 // gutter width: number + two spaces
+		maxNum := 1
+		for _, rl := range rows {
+			if rl.lineNum > maxNum {
+				maxNum = rl.lineNum
+			}
+		}
+		numW = len(fmt.Sprint(maxNum)) + 2 // gutter width: number + two spaces
 	}
+	// shownLine is one visual row. A wrapped logical line is several of these.
+	type shownLine struct {
+		rline
+		piece string
+		start int
+		cont  bool
+	}
+	var shown []shownLine
+	for _, rl := range rows {
+		prefixRunes := 0
+		switch rl.kind {
+		case 1, 2, 3, 4:
+			prefixRunes = 2
+		}
+		cw := w - numW - prefixRunes
+		parts := []wrapPiece{{Text: rl.text, Start: 0}}
+		if wordWrap {
+			if cw < 1 {
+				cw = 1
+			}
+			parts = wrapLine(rl.text, cw)
+		}
+		for i, p := range parts {
+			shown = append(shown, shownLine{rline: rl, piece: p.Text, start: p.Start, cont: i > 0})
+		}
+	}
+	// vertical scroll: keep the dot line, and the rest of its wrap, on screen
+	target, spanEnd := 0, 1
+	if dot > 0 {
+		target = -1
+		for i, vr := range shown {
+			same := vr.lineNum == dot && vr.kind != 1
+			if target < 0 && same {
+				target = i
+			}
+			if target >= 0 && same {
+				spanEnd = i + 1
+				continue
+			}
+			if target >= 0 {
+				break
+			}
+		}
+		if target < 0 {
+			target = 0
+			spanEnd = 1
+		}
+	}
+	viewTop := viewTopFor(len(shown), topRows, target, spanEnd)
 	// dot highlight style: subtle background for the current line
 	dotBg := tcell.ColorDarkSlateGray
 	for r := 0; r < topRows; r++ {
 		idx := viewTop + r
-		if idx >= len(rows) {
+		if idx >= len(shown) {
 			break
 		}
-		rl := rows[idx]
-		isDot := rl.lineNum == dot && dot > 0
+		vr := shown[idx]
+		isDot := vr.lineNum == dot && dot > 0
 		numSt := tcell.StyleDefault.Foreground(tcell.ColorSteelBlue)
 		var bodySt tcell.Style
-		switch rl.kind {
+		switch vr.kind {
 		case 1:
 			bodySt = tcell.StyleDefault.Foreground(tcell.ColorRed)
 		case 2:
@@ -936,7 +977,7 @@ func (u *UI) draw() {
 			bodySt = tcell.StyleDefault.Foreground(tcell.ColorDefault)
 		}
 		prefix := ""
-		switch rl.kind {
+		switch vr.kind {
 		case 1:
 			prefix = "- "
 		case 2:
@@ -944,24 +985,31 @@ func (u *UI) draw() {
 		case 3, 4:
 			prefix = "↕ "
 		}
+		if vr.cont && prefix != "" {
+			prefix = "  "
+		}
 		if isDot {
 			numSt = numSt.Background(dotBg)
 			bodySt = bodySt.Background(dotBg)
 		}
 		gutter := ""
-		if view.shown.ShowNumbers {
-			n := fmt.Sprintf("%*d", numW-2, rl.lineNum)
-			gutter = n + "  "
-		}
-		// Style only what can be shown: styling a very long line is wasted
-		// work (and can freeze the UI under GC pressure).
-		visText := rl.text
-		if avail := w - len(gutter) - len(prefix); avail > 0 {
-			if r := []rune(visText); len(r) > avail {
-				visText = string(r[:avail])
+		if numW > 0 {
+			if vr.cont {
+				gutter = strings.Repeat(" ", numW)
+			} else {
+				gutter = fmt.Sprintf("%*d", numW-2, vr.lineNum) + "  "
 			}
-		} else {
-			visText = ""
+		}
+		// Style only what this row shows. A wrapped piece already fits;
+		// an unwrapped line is clipped to the screen so a huge line
+		// does not get styled end to end.
+		visText := vr.piece
+		avail := w - len([]rune(gutter)) - len([]rune(prefix))
+		if avail < 0 {
+			avail = 0
+		}
+		if rr := []rune(visText); len(rr) > avail {
+			visText = string(rr[:avail])
 		}
 		// build per-cell styles in rune space: LineStyles indexes by rune,
 		// so mixing byte offsets with multibyte text misaligns (and panics).
@@ -969,7 +1017,27 @@ func (u *UI) draw() {
 		gutterR := len(rrunes)
 		rrunes = append(rrunes, []rune(prefix)...)
 		prefixR := len(rrunes)
-		bodyStyles := LineStyles(visText, syn, bodySt)
+		var bodyStyles []tcell.Style
+		if vr.kind == 0 {
+			bodyStyles = LineStyles(visText, syn, bodySt)
+		}
+		var diffStyles []tcell.Style
+		if vr.styles != nil {
+			a := vr.start
+			b := a + len([]rune(visText))
+			if a < 0 {
+				a = 0
+			}
+			if a > len(vr.styles) {
+				a = len(vr.styles)
+			}
+			if b > len(vr.styles) {
+				b = len(vr.styles)
+			}
+			if a < b {
+				diffStyles = vr.styles[a:b]
+			}
+		}
 		rrunes = append(rrunes, []rune(visText)...)
 		styles := make([]tcell.Style, len(rrunes))
 		for i := range styles {
@@ -978,11 +1046,10 @@ func (u *UI) draw() {
 				st = numSt
 			} else if i < prefixR {
 				st = bodySt
-			} else if rl.kind == 0 {
+			} else if vr.kind == 0 && i-prefixR < len(bodyStyles) {
 				st = bodyStyles[i-prefixR]
-			} else if rl.styles != nil && i-prefixR >= 0 && i-prefixR < len(rl.styles) {
-				// characterwise diff rows: per-char styles from the s diff
-				st = rl.styles[i-prefixR]
+			} else if diffStyles != nil && i-prefixR >= 0 && i-prefixR < len(diffStyles) {
+				st = diffStyles[i-prefixR]
 			}
 			styles[i] = st
 		}
@@ -1123,17 +1190,42 @@ func (u *UI) drawCmdPane(top, height, width int) {
 			rows = append(rows, prow{text: p + l, current: false, body: j > 0})
 		}
 	}
-	// scroll so the cursor row is visible
-	curRow := 0
-	for i := 0; i < len(rows); i++ {
-		if rows[i].current {
-			curRow = i
+	if wordWrap && width > 0 {
+		var expanded []prow
+		newCursor := -1
+		for i, pr := range rows {
+			rr := []rune(pr.text)
+			prefix, content := pr.text, ""
+			if len(rr) >= 4 {
+				prefix, content = string(rr[:4]), string(rr[4:])
+			}
+			lines := displayLines(prefix, content, width)
+			row, col, extra := caretCell(prefix, content, width, u.editCol)
+			if i == editCursorRow {
+				if extra {
+					lines = append(lines, strings.Repeat(" ", len([]rune(prefix))))
+				}
+				newCursor = len(expanded) + row
+				u.cursorCol = col
+			}
+			for _, ln := range lines {
+				expanded = append(expanded, prow{text: ln, current: pr.current, body: pr.body})
+			}
+		}
+		rows = expanded
+		editCursorRow = newCursor
+	}
+	// scroll so the caret row is visible
+	focus := editCursorRow
+	if focus < 0 {
+		focus = 0
+		for i := range rows {
+			if rows[i].current {
+				focus = i
+			}
 		}
 	}
-	viewTop := curRow - height + 1
-	if viewTop > curRow {
-		viewTop = curRow
-	}
+	viewTop := focus - height + 1
 	if viewTop < 0 {
 		viewTop = 0
 	}
@@ -1142,8 +1234,9 @@ func (u *UI) drawCmdPane(top, height, width int) {
 		if row := top + (editCursorRow - viewTop); row >= top && row < top+height {
 			u.cursorRow = row
 		}
-		prefixLen := 4 // "%3d " prompt width
-		u.cursorCol = prefixLen + u.editCol
+		if !wordWrap {
+			u.cursorCol = 4 + u.editCol
+		}
 	}
 
 	for r := 0; r < height; r++ {

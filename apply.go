@@ -583,7 +583,7 @@ func (st *EditState) exErr(msg string) {
 func applyEx(st *EditState, rest string) {
 	arg := strings.TrimSpace(rest)
 	if arg == "" {
-		st.exErr("usage: :set nu|nonu|number|nonumber")
+		st.exErr("usage: :set nu|nonu|wordwrap|nowrap|lightmode|darkmode")
 		return
 	}
 	f := strings.Fields(arg)
@@ -607,7 +607,7 @@ func applyEx(st *EditState, rest string) {
 		return
 	case "set":
 		if len(f) < 2 {
-			st.exErr("usage: :set nu|nonu|number|nonumber")
+			st.exErr("usage: :set nu|nonu|wordwrap|nowrap|lightmode|darkmode")
 			return
 		}
 		switch f[1] {
@@ -619,6 +619,10 @@ func applyEx(st *EditState, rest string) {
 			setLightMode(true)
 		case "darkmode", "dark":
 			setLightMode(false)
+		case "wordwrap", "wrap":
+			setWordWrap(true)
+		case "nowrap", "nowordwrap":
+			setWordWrap(false)
 		default:
 			st.exErr("unknown option: " + f[1])
 		}
