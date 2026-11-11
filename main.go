@@ -2,12 +2,9 @@ package main
 
 import (
 	"fmt"
-	"golang.org/x/sys/unix"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/gdamore/tcell/v2"
 )
@@ -210,39 +207,7 @@ func main() {
 			screen.Sync()
 		case *tcell.EventKey:
 			if ev.Key() == tcell.KeyCtrlZ {
-				// Restore the terminal, then reset SIGTSTP to its default
-				// disposition before raising it, so the kernel actually stops
-				// us. If the disposition is left caught/ignored the process
-				// keeps running and the parent shell waits forever.
-				vedlog("ctrl-z: suspending")
-				screen.Fini()
-				vedlog("ctrl-z: screen fini done")
-				// Hand the terminal's foreground process group back to the
-				// shell before stopping. Normally the shell does this itself
-				// when it notices the job stopped, but zsh can fail to notice
-				// a self-raised SIGTSTP, leaving the tty with a stopped pgrp
-				// and the shell blocked forever.
-				if err := tcsetpgrpTo(int(os.Stdin.Fd()), os.Getppid()); err != nil {
-					vedlog(fmt.Sprintf("ctrl-z: tcsetpgrp to shell failed: %v", err))
-				} else {
-					vedlog("ctrl-z: tty handed back to shell pgrp")
-				}
-				signal.Reset(syscall.SIGTSTP)
-				vedlog("ctrl-z: SIGTSTP reset to default, raising now")
-				syscall.Kill(syscall.Getpid(), syscall.SIGTSTP)
-				vedlog("ctrl-z: returned from kill (should only happen if stop unsupported or SIGCONT resumed)")
-				// On a real OS, execution stops inside Kill and resumes here
-				// after SIGCONT. If stopping is unsupported (sandboxes),
-				// Kill returns immediately and we just repaint.
-				// Reclaim the terminal foreground pgrp now that we're resumed.
-				if err := tcsetpgrpTo(int(os.Stdin.Fd()), unix.Getpgrp()); err != nil {
-					vedlog(fmt.Sprintf("resume: tcsetpgrp to self failed: %v", err))
-				} else {
-					vedlog("resume: tty reclaimed")
-				}
-				screen.Init()
-				screen.Clear()
-				screen.Sync() // full repaint after resume
+				suspendProcess(screen)
 				continue
 			}
 			ui.handleKey(ev)
