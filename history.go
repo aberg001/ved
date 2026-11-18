@@ -140,7 +140,9 @@ func (l *StateList) tipState() EditState {
 	return l.nodeState(len(l.Nodes) - 1)
 }
 
-// emptyPromptPair is the tip and its parent, the diff drawn at an empty prompt.
+// emptyPromptPair is the tip and the state it was applied to.
+// Prune keeps that parent while the fresh line is empty. The buffer
+// pane does not draw the pair: an empty line is shown with no diff.
 func (l *StateList) emptyPromptPair() (shown, parent EditState) {
 	if len(l.Nodes) == 0 {
 		return cloneState(l.Root), cloneState(l.Root)

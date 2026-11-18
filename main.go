@@ -660,9 +660,12 @@ func (u *UI) doUndo() {
 }
 
 // paneView is the buffer on screen and the parent it is diffed against.
+// cmd is the command whose effect is showing. It is empty when the prompt
+// is empty and the buffer is the tip itself.
 type paneView struct {
 	shown      EditState
 	parent     EditState
+	cmd        string
 	previewErr string
 	nodeErr    string
 	differ     bool
@@ -684,13 +687,16 @@ func (u *UI) paneView() paneView {
 		if differ && err != nil {
 			verr = err.Error()
 		}
-		return paneView{shown: next, parent: parent, previewErr: verr, differ: differ}
+		return paneView{shown: next, parent: parent, cmd: text, previewErr: verr, differ: differ}
 	}
 
 	if l.Cursor >= len(l.Nodes) {
+		// An empty fresh line has nothing to preview. Show the tip against
+		// itself so the last command's marks leave the buffer. The tip's
+		// message still fills the status line.
 		if strings.TrimSpace(edit) == "" || strings.TrimSpace(edit) == "." {
-			shown, parent := l.emptyPromptPair()
-			return paneView{shown: shown, parent: parent}
+			shown := l.tipState()
+			return paneView{shown: shown, parent: cloneState(shown)}
 		}
 		tip := l.tipState()
 		next, _, err := Apply(tip, edit)
@@ -698,7 +704,7 @@ func (u *UI) paneView() paneView {
 		if err != nil {
 			verr = err.Error()
 		}
-		return paneView{shown: next, parent: tip, previewErr: verr, differ: true}
+		return paneView{shown: next, parent: tip, cmd: edit, previewErr: verr, differ: true}
 	}
 
 	i := l.Cursor
@@ -711,23 +717,30 @@ func (u *UI) paneView() paneView {
 		if differ && err != nil {
 			verr = err.Error()
 		}
-		return paneView{shown: next, parent: parent, previewErr: verr, differ: differ}
+		return paneView{shown: next, parent: parent, cmd: edit, previewErr: verr, differ: differ}
 	}
 	l.materialize(i)
 	shown := cloneState(l.Root)
 	if l.Nodes[i].State != nil {
 		shown = cloneState(*l.Nodes[i].State)
 	}
-	return paneView{shown: shown, parent: parent, nodeErr: l.Nodes[i].Err}
+	return paneView{shown: shown, parent: parent, cmd: n.Text, nodeErr: l.Nodes[i].Err}
 }
 
-// rline is one rendered row in the top pane.
+// rline is one logical row in the buffer diff.
+// kind: 0 normal, 1 old (red), 2 new (green), 3 moved-from, 4 moved-to, 5 gap note.
+// pair ties the old and new rows of a one-line replacement so a window
+// does not show one without the other.
+// chg marks a same-line substitute. The gutter stays blank, and the pane
+// still treats the row as a change.
 type rline struct {
 	text    string
-	kind    int // 0 normal, 1 old(red), 2 new(green), 3 moved-from, 4 moved-to
+	kind    int
 	styles  []tcell.Style
-	lineNum int // 1-based line number in preview buffer for normal lines
-	oldIdx  int // 0-based index into base buffer for old lines
+	lineNum int // 1-based line number in the preview buffer for normal lines
+	oldIdx  int // 0-based index into the base buffer for old lines
+	pair    int
+	chg     bool
 }
 
 // editIsSub reports whether the pending command is a substitute (s), so the
@@ -737,9 +750,6 @@ func (u *UI) editIsSub() bool {
 	e := u.currentEdit()
 	if u.appendMode && u.appendIdx < len(u.list.Nodes) {
 		e = u.list.Nodes[u.appendIdx].Text + "\n" + e
-	}
-	if strings.TrimSpace(e) == "" && u.list.Cursor == len(u.list.Nodes) && len(u.list.Nodes) > 0 {
-		e = u.list.Nodes[len(u.list.Nodes)-1].Text
 	}
 	if len(e) < 2 || e[0] != 's' {
 		return false
@@ -804,6 +814,52 @@ func overlayMove(rows []rline, mv *MoveInfo) {
 	}
 }
 
+// diffRows is the before/after line diff. A one-line substitute that this
+// path still sees keeps the older per-character coloring on the two rows.
+func (u *UI) diffRows(base, preview []string, syn *Syntax, mv *MoveInfo) []rline {
+	var rows []rline
+	changes := DiffLine(base, preview)
+	pairSeq := 0
+	ci := 0
+	oi, ni := 0, 0
+	for oi < len(base) || ni < len(preview) {
+		if ci < len(changes) && oi >= changes[ci].OldStart && ni >= changes[ci].NewStart {
+			ch := changes[ci]
+			pair := 0
+			if ch.OldEnd-ch.OldStart == 1 && ch.NewEnd-ch.NewStart == 1 {
+				pairSeq++
+				pair = pairSeq
+			}
+			for i := ch.OldStart; i < ch.OldEnd; i++ {
+				// deleted lines keep their pre-edit line numbers
+				rows = append(rows, rline{text: base[i], kind: 1, oldIdx: i, lineNum: i + 1, pair: pair})
+			}
+			for i := ch.NewStart; i < ch.NewEnd; i++ {
+				rows = append(rows, rline{text: preview[i], kind: 2, lineNum: i + 1, pair: pair})
+			}
+			if ch.OldEnd-ch.OldStart == 1 && ch.NewEnd-ch.NewStart == 1 && u.editIsSub() {
+				delSt := tcell.StyleDefault.Foreground(tcell.ColorRed)
+				addSt := tcell.StyleDefault.Foreground(tcell.ColorGreen)
+				rows[len(rows)-2].styles, rows[len(rows)-1].styles = charDiffPair(
+					base[ch.OldStart], preview[ch.NewStart], syn, delSt, addSt,
+					tcell.StyleDefault.Foreground(tcell.ColorDefault))
+			}
+			oi, ni = ch.OldEnd, ch.NewEnd
+			ci++
+			continue
+		}
+		if ni < len(preview) {
+			rows = append(rows, rline{text: preview[ni], kind: 0, lineNum: ni + 1})
+			oi++
+			ni++
+		}
+	}
+	if len(changes) > 0 {
+		overlayMove(rows, mv)
+	}
+	return rows
+}
+
 func (u *UI) draw() {
 	s := u.screen
 	w, h := s.Size()
@@ -819,71 +875,30 @@ func (u *UI) draw() {
 		preview.NumLines(), dot, u.list.Cursor, len(u.list.Nodes), view.shown.Msg, view.previewErr, u.currentEdit()))
 
 	// Build the render list: merged diff view.
+	// A substitute is drawn from the command's own matches, one row per
+	// line, instead of a deleted line followed by an inserted line.
 	var rows []rline
 	syn := u.syn.For(view.shown.Filename)
-	changes := DiffLine(base.Lines, preview.Lines)
-	ci := 0
-	oi, ni := 0, 0
-	for oi < len(base.Lines) || ni < len(preview.Lines) {
-		if ci < len(changes) && oi >= changes[ci].OldStart && ni >= changes[ci].NewStart {
-			ch := changes[ci]
-			for i := ch.OldStart; i < ch.OldEnd; i++ {
-				// deleted lines keep their pre-edit line numbers
-				rows = append(rows, rline{text: base.Lines[i], kind: 1, oldIdx: i, lineNum: i + 1})
-			}
-			for i := ch.NewStart; i < ch.NewEnd; i++ {
-				rows = append(rows, rline{text: preview.Lines[i], kind: 2, lineNum: i + 1})
-			}
-			// characterwise diff for substitute commands: one old line replaced
-			// by one new line gets per-character highlighting instead of two
-			// fully colored rows
-			if ch.OldEnd-ch.OldStart == 1 && ch.NewEnd-ch.NewStart == 1 && u.editIsSub() {
-				delSt := tcell.StyleDefault.Foreground(tcell.ColorRed)
-				addSt := tcell.StyleDefault.Foreground(tcell.ColorGreen)
-				rows[len(rows)-2].styles, rows[len(rows)-1].styles = charDiffPair(
-					base.Lines[ch.OldStart], preview.Lines[ch.NewStart], syn, delSt, addSt,
-					tcell.StyleDefault.Foreground(tcell.ColorDefault))
-			}
-			oi, ni = ch.OldEnd, ch.NewEnd
-			ci++
-			continue
-		}
-		if ni < len(preview.Lines) {
-			rows = append(rows, rline{text: preview.Lines[ni], kind: 0, lineNum: ni + 1})
-			oi++
-			ni++
-		}
+	if sub, ok := substituteRows(view.parent, view.cmd, syn); ok {
+		rows = sub
+	} else {
+		rows = u.diffRows(base.Lines, preview.Lines, syn, view.shown.Move)
 	}
-	// If the current command was an m/t, recolor what actually moved/copied
-	// instead of showing the generic (often misleading) delete/insert pair.
-	if len(changes) > 0 {
-		overlayMove(rows, view.shown.Move)
-	}
-	numW := 0
+	maxNum := 1
 	if view.shown.ShowNumbers {
-		maxNum := 1
 		for _, rl := range rows {
 			if rl.lineNum > maxNum {
 				maxNum = rl.lineNum
 			}
 		}
-		numW = len(fmt.Sprint(maxNum)) + 2 // gutter width: number + two spaces
 	}
-	// shownLine is one visual row. A wrapped logical line is several of these.
-	type shownLine struct {
-		rline
-		piece string
-		start int
-		cont  bool
-	}
-	var shown []shownLine
+	textCol := textColumn(view.shown.ShowNumbers, maxNum)
+	// viewRow is one visual row. A wrapped logical line is several of these.
+	// Every row wraps in the columns to the right of textCol, so a diff
+	// mark in the gutter does not make that line wrap sooner.
+	var shown []viewRow
 	for _, rl := range rows {
-		prefixRunes := 0
-		switch rl.kind {
-		case 1, 2, 3, 4:
-			prefixRunes = 2
-		}
-		cw := w - numW - prefixRunes
+		cw := w - textCol
 		parts := []wrapPiece{{Text: rl.text, Start: 0}}
 		if wordWrap {
 			if cw < 1 {
@@ -892,15 +907,16 @@ func (u *UI) draw() {
 			parts = wrapLine(rl.text, cw)
 		}
 		for i, p := range parts {
-			shown = append(shown, shownLine{rline: rl, piece: p.Text, start: p.Start, cont: i > 0})
+			shown = append(shown, viewRow{rline: rl, piece: p.Text, start: p.Start, cont: i > 0})
 		}
 	}
-	// vertical scroll: keep the dot line, and the rest of its wrap, on screen
+	// No line change: keep dot centered. A change anchors the pane instead,
+	// so a delete at the top of a long file is not scrolled off to show dot.
 	target, spanEnd := 0, 1
 	if dot > 0 {
 		target = -1
 		for i, vr := range shown {
-			same := vr.lineNum == dot && vr.kind != 1
+			same := vr.lineNum == dot && vr.kind != 1 && vr.kind != 5
 			if target < 0 && same {
 				target = i
 			}
@@ -917,16 +933,15 @@ func (u *UI) draw() {
 			spanEnd = 1
 		}
 	}
-	viewTop := viewTopFor(len(shown), topRows, target, spanEnd)
+	shown = bufferView(shown, topRows, target, spanEnd)
 	// dot highlight style: subtle background for the current line
 	dotBg := tcell.ColorDarkSlateGray
 	for r := 0; r < topRows; r++ {
-		idx := viewTop + r
-		if idx >= len(shown) {
+		if r >= len(shown) {
 			break
 		}
-		vr := shown[idx]
-		isDot := vr.lineNum == dot && dot > 0
+		vr := shown[r]
+		isDot := vr.lineNum == dot && dot > 0 && vr.kind != 1 && vr.kind != 5
 		numSt := tcell.StyleDefault.Foreground(tcell.ColorSteelBlue)
 		var bodySt tcell.Style
 		switch vr.kind {
@@ -938,38 +953,21 @@ func (u *UI) draw() {
 			bodySt = tcell.StyleDefault.Foreground(tcell.ColorYellow)
 		case 4:
 			bodySt = tcell.StyleDefault.Foreground(tcell.ColorTeal).Bold(true)
+		case 5:
+			bodySt = tcell.StyleDefault.Foreground(tcell.ColorGray)
 		default:
 			bodySt = tcell.StyleDefault.Foreground(tcell.ColorDefault)
-		}
-		prefix := ""
-		switch vr.kind {
-		case 1:
-			prefix = "- "
-		case 2:
-			prefix = "+ "
-		case 3, 4:
-			prefix = "↕ "
-		}
-		if vr.cont && prefix != "" {
-			prefix = "  "
 		}
 		if isDot {
 			numSt = numSt.Background(dotBg)
 			bodySt = bodySt.Background(dotBg)
 		}
-		gutter := ""
-		if numW > 0 {
-			if vr.cont {
-				gutter = strings.Repeat(" ", numW)
-			} else {
-				gutter = fmt.Sprintf("%*d", numW-2, vr.lineNum) + "  "
-			}
-		}
+		gutter := bufferGutter(textCol, view.shown.ShowNumbers, vr.lineNum, vr.kind, vr.cont)
 		// Style only what this row shows. A wrapped piece already fits;
 		// an unwrapped line is clipped to the screen so a huge line
 		// does not get styled end to end.
 		visText := vr.piece
-		avail := w - len([]rune(gutter)) - len([]rune(prefix))
+		avail := w - len([]rune(gutter))
 		if avail < 0 {
 			avail = 0
 		}
@@ -980,12 +978,10 @@ func (u *UI) draw() {
 		// so mixing byte offsets with multibyte text misaligns (and panics).
 		rrunes := []rune(gutter)
 		gutterR := len(rrunes)
-		rrunes = append(rrunes, []rune(prefix)...)
-		prefixR := len(rrunes)
+		// A same-line substitute stores its own red/green styles on a
+		// kind-0 row. Those win over a fresh syntax pass, which would
+		// paint the whole row in the default color.
 		var bodyStyles []tcell.Style
-		if vr.kind == 0 {
-			bodyStyles = LineStyles(visText, syn, bodySt)
-		}
 		var diffStyles []tcell.Style
 		if vr.styles != nil {
 			a := vr.start
@@ -1002,6 +998,8 @@ func (u *UI) draw() {
 			if a < b {
 				diffStyles = vr.styles[a:b]
 			}
+		} else if vr.kind == 0 {
+			bodyStyles = LineStyles(visText, syn, bodySt)
 		}
 		rrunes = append(rrunes, []rune(visText)...)
 		styles := make([]tcell.Style, len(rrunes))
@@ -1009,12 +1007,16 @@ func (u *UI) draw() {
 			st := bodySt
 			if i < gutterR {
 				st = numSt
-			} else if i < prefixR {
-				st = bodySt
-			} else if vr.kind == 0 && i-prefixR < len(bodyStyles) {
-				st = bodyStyles[i-prefixR]
-			} else if diffStyles != nil && i-prefixR >= 0 && i-prefixR < len(diffStyles) {
-				st = diffStyles[i-prefixR]
+				if i == gutterR-2 && vr.kind >= 1 && vr.kind <= 4 && !vr.cont {
+					st = bodySt
+				}
+			} else if diffStyles != nil && i-gutterR >= 0 && i-gutterR < len(diffStyles) {
+				st = diffStyles[i-gutterR]
+				if isDot {
+					st = st.Background(dotBg)
+				}
+			} else if i-gutterR < len(bodyStyles) {
+				st = bodyStyles[i-gutterR]
 			}
 			styles[i] = st
 		}
@@ -1053,8 +1055,8 @@ func (u *UI) draw() {
 	// command pane; drawCmdPane sets u.cursorRow/u.cursorCol to the edit
 	// position when the edit line is on screen.
 	u.cursorRow = -1
-	u.cursorCol = 4 + u.editCol
-	u.drawCmdPane(statusRow+1, h-statusRow-1, w)
+	u.cursorCol = textCol + u.editCol
+	u.drawCmdPane(statusRow+1, h-statusRow-1, w, textCol)
 
 	// editing cursor lives in the command pane
 	if u.cursorRow < 0 {
@@ -1086,14 +1088,16 @@ func cmdPaneHeight(total int) int {
 }
 
 // drawCmdPane renders the command history with the editing cursor line.
-func (u *UI) drawCmdPane(top, height, width int) {
+// textCol is the column where the command text starts, shared with the buffer.
+func (u *UI) drawCmdPane(top, height, width, textCol int) {
 	s := u.screen
 	nodes := u.list.Nodes
 	cursor := u.list.Cursor
 	// Build display rows: each history command is one or more lines; the
 	// current edit occupies its position.
 	type prow struct {
-		text    string
+		prefix  string
+		content string
 		current bool
 		body    bool
 	}
@@ -1115,7 +1119,7 @@ func (u *UI) drawCmdPane(top, height, width int) {
 				// the first line comes as part of editLines[0]
 				bodyLines := strings.Split(nodes[cursor-1].Text, "\n")[1:]
 				for _, l := range bodyLines {
-					rows = append(rows, prow{text: "  > " + l, current: true, body: true})
+					rows = append(rows, prow{prefix: cmdGutter(textCol, 0, true), content: l, current: true, body: true})
 				}
 			}
 			for j, l := range u.editLines {
@@ -1123,12 +1127,9 @@ func (u *UI) drawCmdPane(top, height, width int) {
 				if i == len(nodes) {
 					n = num + 1 // prompt shows the next command's number
 				}
-				p := fmt.Sprintf("%3d ", n)
 				isBody := j > 0
-				if u.appendMode || u.editingBody || isBody {
-					p = "  > "
-				}
-				rows = append(rows, prow{text: p + l, current: true, body: isBody})
+				body := u.appendMode || u.editingBody || isBody
+				rows = append(rows, prow{prefix: cmdGutter(textCol, n, body), content: l, current: true, body: isBody})
 				if j == u.editRow {
 					editCursorRow = len(rows) - 1
 				}
@@ -1143,38 +1144,30 @@ func (u *UI) drawCmdPane(top, height, width int) {
 			// the collecting command's body is rendered by the append block
 			// below; only show its first line here.
 			lines := strings.Split(c.Text, "\n")
-			rows = append(rows, prow{text: fmt.Sprintf("%3d ", num) + lines[0], current: false})
+			rows = append(rows, prow{prefix: cmdGutter(textCol, num, false), content: lines[0], current: false})
 			continue
 		}
-		prompt := fmt.Sprintf("%3d ", num)
 		for j, l := range strings.Split(c.Text, "\n") {
-			p := prompt
-			if j > 0 {
-				p = "  > "
-			}
-			rows = append(rows, prow{text: p + l, current: false, body: j > 0})
+			rows = append(rows, prow{prefix: cmdGutter(textCol, num, j > 0), content: l, current: false, body: j > 0})
 		}
 	}
 	if wordWrap && width > 0 {
 		var expanded []prow
 		newCursor := -1
 		for i, pr := range rows {
-			rr := []rune(pr.text)
-			prefix, content := pr.text, ""
-			if len(rr) >= 4 {
-				prefix, content = string(rr[:4]), string(rr[4:])
-			}
-			lines := displayLines(prefix, content, width)
-			row, col, extra := caretCell(prefix, content, width, u.editCol)
+			lines := displayLines(pr.prefix, pr.content, width)
+			row, col, extra := caretCell(pr.prefix, pr.content, width, u.editCol)
 			if i == editCursorRow {
 				if extra {
-					lines = append(lines, strings.Repeat(" ", len([]rune(prefix))))
+					lines = append(lines, strings.Repeat(" ", len([]rune(pr.prefix))))
 				}
 				newCursor = len(expanded) + row
 				u.cursorCol = col
 			}
 			for _, ln := range lines {
-				expanded = append(expanded, prow{text: ln, current: pr.current, body: pr.body})
+				// displayLines already joined the gutter and the text,
+				// with a blank gutter on continuation rows.
+				expanded = append(expanded, prow{content: ln, current: pr.current, body: pr.body})
 			}
 		}
 		rows = expanded
@@ -1200,7 +1193,7 @@ func (u *UI) drawCmdPane(top, height, width int) {
 			u.cursorRow = row
 		}
 		if !wordWrap {
-			u.cursorCol = 4 + u.editCol
+			u.cursorCol = textCol + u.editCol
 		}
 	}
 
@@ -1222,7 +1215,7 @@ func (u *UI) drawCmdPane(top, height, width int) {
 		} else {
 			st = st.Foreground(theme.HistHint)
 		}
-		drawText(s, 0, top+r, width, pr.text, st)
+		drawText(s, 0, top+r, width, pr.prefix+pr.content, st)
 	}
 }
 

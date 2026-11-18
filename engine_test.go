@@ -66,6 +66,30 @@ func TestSearchAddress(t *testing.T) {
 	eq(t, st.Lines, []string{"one", "tw0", "three"})
 }
 
+func TestBareSearchMovesDot(t *testing.T) {
+	st := runScript(t, "one\ntwo\nthree\n", []string{"/two"})
+	if st.Dot != 2 || st.Msg != "two" {
+		t.Fatalf("dot %d msg %q", st.Dot, st.Msg)
+	}
+	st = runScript(t, "one\ntwo\nthree\n", []string{"?one"})
+	if st.Dot != 1 || st.Msg != "one" {
+		t.Fatalf("dot %d msg %q", st.Dot, st.Msg)
+	}
+	st = runScript(t, "one\ntwo\nthree\n", []string{"/two", "/"})
+	if st.Dot != 2 {
+		t.Fatalf("repeat search dot %d", st.Dot)
+	}
+	st = runScript(t, "one\ntwo\nthree\n", []string{"/two/d"})
+	eq(t, st.Lines, []string{"one", "three"})
+	if st.Dot != 2 {
+		t.Fatalf("dot after delete %d", st.Dot)
+	}
+	base := EditState{Lines: []string{"one", "two"}, Dot: 2, Marks: map[byte]int{}}
+	if _, _, err := Apply(base, "/zzz"); err == nil || !strings.Contains(err.Error(), "no match") {
+		t.Fatalf("missing: %v", err)
+	}
+}
+
 func TestDiffLine(t *testing.T) {
 	cs := DiffLine(strings.Split("a\nb\nc\n", "\n"), strings.Split("a\nB\nc\nd\n", "\n"))
 	if len(cs) != 2 {

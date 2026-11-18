@@ -58,12 +58,8 @@ func (a *addrParser) parseOne() (int, error) {
 			base = l
 			have = true
 		case '/':
-			end := strings.IndexByte(a.s[a.i+1:], '/')
-			if end < 0 {
-				return 0, fmt.Errorf("unterminated regex")
-			}
-			pat := a.s[a.i+1 : a.i+1+end]
-			a.i += end + 2
+			pat, next := takePattern(a.s, a.i, '/')
+			a.i = next
 			if pat == "" {
 				pat = a.st.LastRegex
 			} else {
@@ -85,12 +81,8 @@ func (a *addrParser) parseOne() (int, error) {
 			}
 			return 0, fmt.Errorf("no match")
 		case '?':
-			end := strings.IndexByte(a.s[a.i+1:], '?')
-			if end < 0 {
-				return 0, fmt.Errorf("unterminated regex")
-			}
-			pat := a.s[a.i+1 : a.i+1+end]
-			a.i += end + 2
+			pat, next := takePattern(a.s, a.i, '?')
+			a.i = next
 			if pat == "" {
 				pat = a.st.LastRegex
 			} else {
@@ -245,6 +237,18 @@ func (a *addrParser) parseRange() (int, int, error) {
 	return l1, l2, nil
 }
 
+// takePattern reads the text after an opening search delimiter.
+// ed lets the closing delimiter be omitted when the pattern ends the address,
+// so /foo and ?foo move dot the same way /foo/ and ?foo/ do.
+func takePattern(s string, i int, delim byte) (pat string, next int) {
+	rest := s[i+1:]
+	end := strings.IndexByte(rest, delim)
+	if end < 0 {
+		return rest, len(s)
+	}
+	return rest[:end], i + 1 + end + 1
+}
+
 func parseSingle(arg string, st *EditState) (int, error) {
 	ap := &addrParser{s: arg, st: st}
 	return ap.parseOne()
@@ -259,9 +263,18 @@ func checkDest(dest int, b *Buffer) error {
 	return nil
 }
 
-func doSubstitute(b *Buffer, arg string, l1, l2 int) error {
+// subProg is one compiled substitute, shared by the engine and the pane.
+// A missing closing delimiter is still a program: the pattern deletes
+// until the replacement is typed, and flags stay empty until their delimiter.
+type subProg struct {
+	re     *regexp.Regexp
+	repl   string
+	global bool
+}
+
+func compileSub(arg string) (subProg, error) {
 	if arg == "" {
-		return fmt.Errorf("s: missing pattern")
+		return subProg{}, fmt.Errorf("s: missing pattern")
 	}
 	delim := arg[0]
 	rest := arg[1:]
@@ -297,7 +310,7 @@ func doSubstitute(b *Buffer, arg string, l1, l2 int) error {
 	}
 
 	if pat == "" {
-		return fmt.Errorf("s: empty pattern")
+		return subProg{}, fmt.Errorf("s: empty pattern")
 	}
 	global := strings.Contains(flags, "g")
 
@@ -319,7 +332,7 @@ func doSubstitute(b *Buffer, arg string, l1, l2 int) error {
 	}
 	re, err := regexp.Compile(pb.String())
 	if err != nil {
-		return err
+		return subProg{}, err
 	}
 
 	// ed replacement -> Go replacement: \\d -> \\d stays (Go uses $n),
@@ -351,19 +364,30 @@ func doSubstitute(b *Buffer, arg string, l1, l2 int) error {
 			rb.WriteByte(repl[i])
 		}
 	}
-	final := rb.String()
+	return subProg{re: re, repl: rb.String(), global: global}, nil
+}
 
+// applySubLine rewrites one line. Without g, only the first match is replaced.
+// The result equals the line when nothing matches.
+func applySubLine(line string, p subProg) string {
+	if p.global {
+		return p.re.ReplaceAllString(line, p.repl)
+	}
+	loc := p.re.FindStringIndex(line)
+	if loc == nil {
+		return line
+	}
+	return line[:loc[0]] + p.re.ReplaceAllString(line[loc[0]:loc[1]], p.repl) + line[loc[1]:]
+}
+
+func doSubstitute(b *Buffer, arg string, l1, l2 int) error {
+	p, err := compileSub(arg)
+	if err != nil {
+		return err
+	}
 	count := 0
 	for i := l1; i <= l2; i++ {
-		nl := re.ReplaceAllString(b.Lines[i-1], final)
-		if !global {
-			// ed default: replace first match only
-			loc := re.FindStringIndex(b.Lines[i-1])
-			if loc == nil {
-				continue
-			}
-			nl = b.Lines[i-1][:loc[0]] + re.ReplaceAllString(b.Lines[i-1][loc[0]:loc[1]], final) + b.Lines[i-1][loc[1]:]
-		}
+		nl := applySubLine(b.Lines[i-1], p)
 		if nl != b.Lines[i-1] {
 			b.Lines[i-1] = nl
 			count++

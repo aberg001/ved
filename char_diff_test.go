@@ -78,3 +78,19 @@ func TestEditIsSub(t *testing.T) {
 		t.Fatal("addressed s at start of line without leading digits handled by engine, gate is best-effort")
 	}
 }
+
+func TestEditIsSubIgnoresEmptyPrompt(t *testing.T) {
+	l := NewList("t.txt", []string{"one", "two"})
+	if l.commitTail("s/two/TWO/", false) {
+		t.Fatal("quit")
+	}
+	u := &UI{list: l, editLines: []string{""}}
+	if u.editIsSub() {
+		t.Fatal("empty prompt is not a substitute")
+	}
+	l.Cursor = 0
+	u.editLines = []string{"s/two/TWO/"}
+	if !u.editIsSub() {
+		t.Fatal("cursor on an s command is a substitute")
+	}
+}

@@ -114,11 +114,12 @@ func TestDrawWrapsBufferAndCommand(t *testing.T) {
 	if w == 0 {
 		w = width
 	}
-	// "one two three four " fits in 20; "five" is the next buffer row
-	if got := screenRow(cells, w, 0); got != "one two three four" {
+	// gutter is 4 columns, shared with the command pane, so the text
+	// wraps in the remaining 16. "one two three " fits; "four five" is next.
+	if got := screenRow(cells, w, 0); got != "    one two three" {
 		t.Fatalf("row 0 %q", got)
 	}
-	if got := screenRow(cells, w, 1); got != "five" {
+	if got := screenRow(cells, w, 1); got != "    four five" {
 		t.Fatalf("row 1 %q", got)
 	}
 	// command pane is the bottom 3 rows; the caret is on the wrapped tail
@@ -141,10 +142,10 @@ func TestDrawWrapsBufferAndCommand(t *testing.T) {
 	if w == 0 {
 		w = width
 	}
-	if got := screenRow(cells, w, 0); got != "1  one two three" {
+	if got := screenRow(cells, w, 0); got != " 1  one two three" {
 		t.Fatalf("numbered row 0 %q", got)
 	}
-	if got := screenRow(cells, w, 1); got != "   four five" {
+	if got := screenRow(cells, w, 1); got != "    four five" {
 		t.Fatalf("numbered row 1 %q", got)
 	}
 
@@ -155,7 +156,7 @@ func TestDrawWrapsBufferAndCommand(t *testing.T) {
 	if w == 0 {
 		w = width
 	}
-	if got := screenRow(cells, w, 0); !strings.HasPrefix(got, "one two three four") || strings.Contains(got, "five") {
+	if got := screenRow(cells, w, 0); !strings.HasPrefix(got, "    one two three") || strings.Contains(got, "five") {
 		t.Fatalf("nowrap row 0 %q", got)
 	}
 	if got := screenRow(cells, w, 1); got != "" {
