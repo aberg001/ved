@@ -23,13 +23,12 @@ type UI struct {
 	editCol   int
 	killRing  []string // most recent kill first
 	quit      bool
-	// append mode: after entering a/i/c, subsequent lines become the body
-	// of that command until a lone "." is entered.
+	// appendMode is only the line-at-a-time feeder for startup scripts
+	// (-e and ~/.vedrc). Interactive editing never sets it: the command
+	// window is ordinary text, and a "." line is just the last line of
+	// an a/i/c command.
 	appendMode bool
-	appendIdx  int // index of the command collecting the body
-	// editing the body of an existing a/i/c command (left collect mode via
-	// up-arrow, or mid-body editing); Enter adds lines, Down exits
-	editingBody bool
+	appendIdx  int // index of the script command collecting a body
 	// quiet: commands committed while set are marked Hidden (not shown in
 	// history) — used when executing ~/.vedrc at startup
 	quiet bool
@@ -295,36 +294,31 @@ func (u *UI) handleKey(ev *tcell.EventKey) {
 		if u.editRow > 0 {
 			u.editRow--
 			u.editCol = len([]rune(u.editLines[u.editRow]))
-		} else if u.appendMode {
-			// moving up out of the append edit: fold the in-progress line into
-			// the collecting command so un-committed typing is not lost
-			if text := u.currentEdit(); strings.TrimSpace(text) != "" {
+			break
+		}
+		if u.appendMode {
+			// A startup script left a body open. Fold the in-progress line
+			// into that command before leaving it.
+			if text := strings.TrimRight(u.currentEdit(), "\n"); strings.TrimSpace(text) != "" {
 				u.list.Nodes[u.appendIdx].Text += "\n" + text
 			}
 			u.appendMode = false
 			u.historyUp()
-			u.editingBody = true
-			u.editRow = len(u.editLines) - 1
-			if u.editRow < 0 {
-				u.editRow = 0
-			}
-			u.editCol = len([]rune(u.editLines[u.editRow]))
-		} else {
-			if u.list.Cursor < len(u.list.Nodes) {
-				u.commitEditOnLeave(u.list.Cursor)
-				u.editingBody = false
-			}
-			u.historyUp()
+			break
 		}
+		if u.list.Cursor == len(u.list.Nodes) {
+			u.parkFreshDraft()
+		} else {
+			u.commitEditOnLeave(u.list.Cursor)
+		}
+		u.historyUp()
 	case tcell.KeyCtrlN, tcell.KeyDown:
 		if u.editRow < len(u.editLines)-1 {
-			// still inside this command; keep editingBody
 			u.editRow++
 			u.editCol = len([]rune(u.editLines[u.editRow]))
 		} else {
 			if u.list.Cursor < len(u.list.Nodes) {
 				u.commitEditOnLeave(u.list.Cursor)
-				u.editingBody = false
 			}
 			u.historyDown()
 		}
@@ -408,57 +402,135 @@ func (u *UI) handleKey(ev *tcell.EventKey) {
 		u.editCol++
 		u.editLines[u.editRow] = line
 	case tcell.KeyEnter:
-		if u.editingBody {
-			line := u.editLines[u.editRow]
-			if strings.TrimSpace(line) == "." {
-				u.closeBody()
-				return
-			}
-			// insert a line break at the cursor, like collect mode
-			rr := []rune(line)
-			u.editLines[u.editRow] = string(rr[:u.editCol])
-			next := string(rr[u.editCol:])
-			u.editLines = append(u.editLines[:u.editRow+1],
-				append([]string{next}, u.editLines[u.editRow+1:]...)...)
-			u.editRow++
-			u.editCol = len([]rune(next))
-			return
+		// A startup script can still be collecting a body. Typing never
+		// enters that mode; Enter there is the script feeder's next line.
+		if u.appendMode {
+			u.commit()
+			break
 		}
-		u.commit()
+		u.breakLine()
 	}
 }
 
-// closeBody drops the lone "." and either performs an open node or
-// edits an already-performed body command. It does not splice a blank.
-func (u *UI) closeBody() {
-	if u.editRow > 0 {
-		u.editLines = u.editLines[:u.editRow]
-	} else if len(u.editLines) > 0 {
-		u.editLines = u.editLines[1:]
-	}
-	if len(u.editLines) == 0 {
-		u.editLines = []string{""}
-	}
-	i := u.list.Cursor
-	if i < 0 || i >= len(u.list.Nodes) {
-		u.editingBody = false
+// breakLine is Enter in the command window: split the line at the caret
+// and leave the caret at column 0 of the new line. A finished command on
+// the fresh line is filed into history. Nothing here enters a capture mode,
+// and a "." line is kept as text.
+func (u *UI) breakLine() {
+	if strings.TrimSpace(u.currentEdit()) == "u" {
+		u.doUndo()
 		return
 	}
-	text := u.currentEdit()
-	if u.list.Nodes[i].Open {
-		u.list.Nodes[i].Text = text
-		quit := u.list.finishOpen(i)
-		u.appendMode = false
-		u.editingBody = false
-		u.list.Cursor = len(u.list.Nodes)
+	if u.promotePrefixedCommand() {
+		return
+	}
+	if u.list.Cursor == len(u.list.Nodes) && len(u.editLines) == 1 {
+		t := strings.TrimSpace(u.editLines[0])
+		if t == "" || t == "." {
+			return
+		}
+	}
+	u.splitAtCaret()
+	if u.list.Cursor == len(u.list.Nodes) {
+		u.commitFinishedDraft()
+	}
+}
+
+// splitAtCaret breaks the current line at the caret. The caret goes to
+// column 0 of the right-hand line.
+func (u *UI) splitAtCaret() {
+	rr := []rune(u.editLines[u.editRow])
+	if u.editCol > len(rr) {
+		u.editCol = len(rr)
+	}
+	left := string(rr[:u.editCol])
+	right := string(rr[u.editCol:])
+	u.editLines[u.editRow] = left
+	u.editLines = append(u.editLines[:u.editRow+1],
+		append([]string{right}, u.editLines[u.editRow+1:]...)...)
+	u.editRow++
+	u.editCol = 0
+}
+
+// promotePrefixedCommand handles typing a new a/i/c command in front of an
+// existing command line. The line is "i"+"a" with the caret between them;
+// a plain split would leave the caret on "a", and the next letters would
+// glue onto the old command. Instead the old line is restored and the new
+// command starts on its own lines above it, with the caret on a fresh line.
+func (u *UI) promotePrefixedCommand() bool {
+	if u.editRow != 0 || u.list.Cursor >= len(u.list.Nodes) {
+		return false
+	}
+	rr := []rune(u.editLines[0])
+	if u.editCol <= 0 || u.editCol >= len(rr) {
+		return false
+	}
+	prefix := string(rr[:u.editCol])
+	rest := string(rr[u.editCol:])
+	if !cmdTakesBody(prefix) {
+		return false
+	}
+	orig := strings.Split(u.list.Nodes[u.list.Cursor].Text, "\n")
+	if len(orig) == 0 || rest != orig[0] || len(u.editLines) != len(orig) {
+		return false
+	}
+	for i := 1; i < len(orig); i++ {
+		if u.editLines[i] != orig[i] {
+			return false
+		}
+	}
+	idx := u.list.Cursor
+	u.list.insertStale(idx, prefix)
+	u.editLines = []string{prefix, ""}
+	u.editRow = 1
+	u.editCol = 0
+	u.list.afterMove(false)
+	return true
+}
+
+// commitFinishedDraft files a completed command off the fresh line.
+// A one-line command is complete when Enter is pressed at its end.
+// An a/i/c command is complete when Enter is pressed at the end of its
+// "." line. The "." stays in the stored text. Enter in the middle of a
+// line, or a body that has no "." yet, only inserts a line break.
+func (u *UI) commitFinishedDraft() {
+	if u.editRow != len(u.editLines)-1 || u.editLines[u.editRow] != "" {
+		return
+	}
+	finished := u.editLines[:u.editRow]
+	if len(finished) == 0 {
+		return
+	}
+	if cmdTakesBody(finished[0]) {
+		if strings.TrimSpace(finished[len(finished)-1]) != "." {
+			return
+		}
+		u.quit = u.list.commitTail(strings.Join(finished, "\n"), u.quiet)
 		u.resetEdit()
 		u.list.afterMove(true)
-		u.quit = quit
 		return
 	}
-	u.list.editNode(i, text)
-	u.editingBody = false
-	u.loadCurrent()
+	if len(finished) != 1 {
+		return
+	}
+	u.quit = u.list.commitTail(finished[0], u.quiet)
+	u.resetEdit()
+	u.list.afterMove(true)
+}
+
+// parkFreshDraft keeps an uncommitted fresh line when Up leaves it, so the
+// text is not thrown away. Effects do not run; Enter on the fresh line is
+// what commits a command.
+func (u *UI) parkFreshDraft() {
+	text := strings.TrimRight(u.currentEdit(), "\n")
+	if strings.TrimSpace(text) == "" || strings.TrimSpace(text) == "." {
+		return
+	}
+	l := u.list
+	if l.Cursor != len(l.Nodes) {
+		return
+	}
+	l.Nodes = append(l.Nodes, Node{Text: text, Hidden: u.quiet, Stale: true})
 }
 
 // historyUp moves the edit cursor to the previous visible command.
@@ -503,7 +575,6 @@ func (u *UI) loadCurrent() {
 		if len(u.editLines) == 0 {
 			u.editLines = []string{""}
 		}
-		u.editingBody = l.Nodes[l.Cursor].Open || cmdTakesBody(u.editLines[0])
 		u.editRow = len(u.editLines) - 1
 		u.editCol = len([]rune(u.editLines[u.editRow]))
 	}
@@ -521,7 +592,7 @@ func (u *UI) commitEditOnLeave(i int) {
 	if i < 0 || i >= len(u.list.Nodes) {
 		return
 	}
-	text := u.currentEdit()
+	text := strings.TrimRight(u.currentEdit(), "\n")
 	n := &u.list.Nodes[i]
 	if n.Open {
 		if text != n.Text {
@@ -605,9 +676,11 @@ func (u *UI) commit() {
 
 	if u.appendMode {
 		if trimmed == "." {
+			// Keep the terminator in the command text. Apply strips it
+			// from the body, so the buffer does not gain a "." line.
+			u.list.Nodes[u.appendIdx].Text += "\n."
 			quit := u.list.finishOpen(u.appendIdx)
 			u.appendMode = false
-			u.editingBody = false
 			u.list.Cursor = len(u.list.Nodes)
 			u.resetEdit()
 			u.list.afterMove(true)
@@ -621,16 +694,10 @@ func (u *UI) commit() {
 	}
 
 	if u.list.Cursor < len(u.list.Nodes) {
-		if cmdTakesBody(text) {
-			// A finished node turning into a body is an edit, not a first commit.
-			u.list.markStale(u.list.Cursor, text)
-			u.editingBody = true
-			return
-		}
-		u.list.markStale(u.list.Cursor, text)
-		u.list.spliceBlank(u.list.Cursor)
-		u.editingBody = false
-		u.resetEdit()
+		// Script entry landed on a history line. Store the text. Do not
+		// insert a blank node: that slot is what made later w/q look dead.
+		u.list.editNode(u.list.Cursor, text)
+		u.loadCurrent()
 		return
 	}
 
@@ -653,7 +720,6 @@ func (u *UI) commit() {
 func (u *UI) doUndo() {
 	u.list.undo()
 	u.appendMode = false
-	u.editingBody = false
 	u.appendIdx = 0
 	u.resetEdit()
 	u.list.afterMove(true)
@@ -1128,7 +1194,7 @@ func (u *UI) drawCmdPane(top, height, width, textCol int) {
 					n = num + 1 // prompt shows the next command's number
 				}
 				isBody := j > 0
-				body := u.appendMode || u.editingBody || isBody
+				body := u.appendMode || isBody
 				rows = append(rows, prow{prefix: cmdGutter(textCol, n, body), content: l, current: true, body: isBody})
 				if j == u.editRow {
 					editCursorRow = len(rows) - 1

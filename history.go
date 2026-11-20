@@ -256,6 +256,28 @@ func (l *StateList) spliceBlank(i int) {
 	l.Cursor = i + 1
 }
 
+// insertStale inserts a command at i and puts the cursor on it.
+// The new node and every node after it drop stored state. Effects do not run:
+// this is an edit of history, not a new tail commit.
+func (l *StateList) insertStale(i int, text string) {
+	if i < 0 {
+		i = 0
+	}
+	if i > len(l.Nodes) {
+		i = len(l.Nodes)
+	}
+	l.Nodes = append(l.Nodes, Node{})
+	copy(l.Nodes[i+1:], l.Nodes[i:])
+	l.Nodes[i] = Node{Text: text, Stale: true}
+	for j := i; j < len(l.Nodes); j++ {
+		l.Nodes[j].Stale = true
+		l.Nodes[j].State = nil
+		l.Nodes[j].Pin = false
+		l.Nodes[j].ShellOut = ""
+	}
+	l.Cursor = i
+}
+
 // prune drops State on every node outside the exempt set.
 // emptyPrompt is true when the cursor is the fresh line and the edit
 // buffer is empty, which is the case that keeps Nodes[len-2].

@@ -217,7 +217,12 @@ func applyTo(st *EditState, effects *[]Effect, text string) error {
 	case 'i':
 		pureInsert(st, effects, l1-1, body)
 		if len(body) > 0 {
+			// Address 0 is the empty buffer. The last new line is len(body),
+			// not l1+len-1, which would land one line early.
 			st.Dot = l1 + len(body) - 1
+			if l1 < 1 {
+				st.Dot = len(body)
+			}
 		}
 	case 'c':
 		if l1 < 1 || l2 > len(st.Lines) {
