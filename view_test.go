@@ -59,24 +59,61 @@ func TestTextColumnAndGutters(t *testing.T) {
 	if bufferGutter(5, true, 20, 2, false) != " 20+ " || bufferGutter(5, true, 20, 0, true) != "     " {
 		t.Fatalf("numbered %q %q", bufferGutter(5, true, 20, 2, false), bufferGutter(5, true, 20, 0, true))
 	}
-	if cmdGutter(4, 1, false) != "  1 " || cmdGutter(4, 1, true) != "  > " {
-		t.Fatalf("cmd %q %q", cmdGutter(4, 1, false), cmdGutter(4, 1, true))
+	if cmdGutter(4, '>') != "  > " || cmdGutter(4, '"') != "  \" " || cmdGutter(4, 0) != "  > " {
+		t.Fatalf("cmd %q %q %q", cmdGutter(4, '>'), cmdGutter(4, '"'), cmdGutter(4, 0))
 	}
-	if cmdGutter(6, 12, false) != "   12 " || cmdGutter(6, 1, true) != "    > " {
-		t.Fatalf("wide cmd %q %q", cmdGutter(6, 12, false), cmdGutter(6, 1, true))
+	if cmdGutter(6, '>') != "    > " || cmdGutter(6, '"') != "    \" " {
+		t.Fatalf("wide cmd %q %q", cmdGutter(6, '>'), cmdGutter(6, '"'))
 	}
 	// the text after every gutter starts at the same rune index
 	samples := []string{
 		bufferGutter(6, true, 1000, 0, false),
 		bufferGutter(6, true, 1000, 1, false),
 		bufferGutter(6, true, 1000, 2, true),
-		cmdGutter(6, 3, false),
-		cmdGutter(6, 3, true),
+		cmdGutter(6, '>'),
+		cmdGutter(6, '"'),
 	}
 	for _, g := range samples {
 		if len([]rune(g)) != 6 {
 			t.Fatalf("gutter %q width %d", g, len([]rune(g)))
 		}
+	}
+}
+
+func TestCmdPrefixAndSkipNote(t *testing.T) {
+	check := func(line string, body bool, mark rune, note string) {
+		t.Helper()
+		if got := cmdPrefix(line, body); got != mark {
+			t.Fatalf("%q body=%v mark %q want %q", line, body, string(got), string(mark))
+		}
+		if body {
+			return
+		}
+		if got := skipNote(cmdLetter(line)); got != note {
+			t.Fatalf("%q note %q want %q", line, got, note)
+		}
+	}
+	for _, line := range []string{"d", "1d", "s/a/b/", "q", "r", "g/re/w", "2a", ""} {
+		check(line, false, '>', "")
+	}
+	check("2a", true, '"', "")
+	for _, line := range []string{"w", "1,3w", "1,3w wait", "wq", "wq file", "/foo/w", "%w", ".,$w", "2 w", "W"} {
+		check(line, false, '!', "not written")
+	}
+	check(":set nu", false, '!', "not re-run")
+	check("!ls", false, '!', "not re-run")
+	check("e", false, '!', "not re-read")
+	check("E file", false, '!', "not re-read")
+
+	if start, shown, ok := fitNote(40, 6, "not written"); !ok || start != 29 || shown != "not written" {
+		t.Fatalf("fit %d %q %v", start, shown, ok)
+	}
+	if _, _, ok := fitNote(20, 16, "not written"); ok {
+		t.Fatal("note fit in three columns")
+	}
+	start, shown, ok := fitNote(12, 2, "not written")
+	if !ok || start != 3 || shown != "not writ…" {
+		t.Fatalf("clip %d %q %v", start, shown, ok)
 	}
 }
 

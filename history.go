@@ -76,6 +76,10 @@ type Node struct {
 	State    *EditState
 	Stale    bool
 	Pin      bool
+	// Ran is true after this text's effects have been performed.
+	// History edits clear it. A side-effect command with Ran false
+	// did not write, read, or run.
+	Ran bool
 }
 
 // StateList is the sentinel root plus the command nodes.
@@ -246,6 +250,7 @@ func (l *StateList) markStale(i int, text string) {
 		l.Nodes[j].State = nil
 		l.Nodes[j].Pin = false
 		l.Nodes[j].ShellOut = ""
+		l.Nodes[j].Ran = false
 	}
 }
 
@@ -274,6 +279,7 @@ func (l *StateList) insertStale(i int, text string) {
 		l.Nodes[j].State = nil
 		l.Nodes[j].Pin = false
 		l.Nodes[j].ShellOut = ""
+		l.Nodes[j].Ran = false
 	}
 	l.Cursor = i
 }
@@ -375,6 +381,7 @@ func (l *StateList) finishOpen(i int) bool {
 		l.Nodes[j].State = nil
 		l.Nodes[j].Pin = false
 		l.Nodes[j].ShellOut = ""
+		l.Nodes[j].Ran = false
 	}
 	return quit
 }
@@ -400,6 +407,7 @@ func (l *StateList) runTail(parent EditState, text string) (Node, bool) {
 		topR:  letter == 'r',
 		topE:  letter == 'e' || letter == 'E',
 	})
+	node.Ran = true
 	node.ShellOut = out.shellOut
 	node.Pin = out.pinned
 	if out.err != nil {

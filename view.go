@@ -3,11 +3,12 @@ package main
 import (
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // textColumn is the screen column where buffer text and command text start.
-// The gutter to its left holds a line or command number, a diff mark, and a
-// space. It is at least 4 columns, the width of "%3d " and "  > ".
+// The gutter to its left holds a line number or a command mark, a diff mark,
+// and a space. It is at least 4 columns, the width of "%3d " and "  > ".
 func textColumn(showNumbers bool, maxNum int) int {
 	const cmd = 4
 	if !showNumbers {
@@ -58,21 +59,140 @@ func bufferGutter(textCol int, showNumbers bool, lineNum, kind int, cont bool) s
 }
 
 // cmdGutter is the textColumn-wide margin in front of a command row.
-// A body line puts '>' where a diff mark would sit. A command number is
-// right-aligned with a trailing space, matching "%3d " when textCol is 4.
-func cmdGutter(textCol, num int, body bool) string {
+// mark sits where a diff mark would sit: '>' command, '"' a/c/i text, '!' side effect.
+func cmdGutter(textCol int, mark rune) string {
 	if textCol < 2 {
 		textCol = 2
 	}
-	if body {
-		g := make([]rune, textCol)
-		for i := range g {
-			g[i] = ' '
-		}
-		g[textCol-2] = '>'
-		return string(g)
+	if mark == 0 {
+		mark = '>'
 	}
-	return fmt.Sprintf("%*d ", textCol-1, num)
+	g := make([]rune, textCol)
+	for i := range g {
+		g[i] = ' '
+	}
+	g[textCol-2] = mark
+	return string(g)
+}
+
+// cmdPrefix is the gutter mark for one command row.
+// Body lines of a/i/c are quoted text. !, e, E, w, W, and : reach outside
+// the buffer and wear '!'. Everything else is a normal command.
+func cmdPrefix(line string, body bool) rune {
+	if body {
+		return '"'
+	}
+	if skipNote(cmdLetter(line)) != "" {
+		return '!'
+	}
+	return '>'
+}
+
+// cmdLetter is the command byte after a syntactic address, or 0.
+// wq is reported as 'w'. The address is not evaluated.
+func cmdLetter(line string) byte {
+	s := line
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	i := 0
+	skipSpace := func() {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+	skipAtom := func() {
+		skipSpace()
+		if i >= len(s) {
+			return
+		}
+		switch s[i] {
+		case '/', '?':
+			_, i = takePattern(s, i, s[i])
+		case '\'':
+			i++
+			if i < len(s) {
+				i++
+			}
+		case '.', '$':
+			i++
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '-':
+			if s[i] == '+' || s[i] == '-' {
+				i++
+			}
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+		}
+		for {
+			j := i
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+			if j < len(s) && (s[j] == '+' || s[j] == '-') {
+				i = j + 1
+				for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+					i++
+				}
+				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+					i++
+				}
+				continue
+			}
+			break
+		}
+	}
+	skipSpace()
+	if i < len(s) && s[i] == '%' {
+		i++
+	}
+	skipAtom()
+	skipSpace()
+	if i < len(s) && (s[i] == ',' || s[i] == ';') {
+		i++
+		skipAtom()
+	}
+	skipSpace()
+	if i >= len(s) {
+		return 0
+	}
+	rest := s[i:]
+	if strings.HasPrefix(rest, "wq") && (len(rest) == 2 || rest[2] == ' ' || rest[2] == '\t') {
+		return 'w'
+	}
+	return rest[0]
+}
+
+// skipNote is the historic-mode warning for a side-effect command whose
+// effects were not performed. Other commands return "".
+func skipNote(letter byte) string {
+	switch letter {
+	case '!', ':':
+		return "not re-run"
+	case 'e', 'E':
+		return "not re-read"
+	case 'w', 'W':
+		return "not written"
+	}
+	return ""
+}
+
+// fitNote right-justifies note on a row of width, after the text.
+// A note that does not fit is clipped. Fewer than four columns left
+// drops the note; the status line keeps the full text.
+func fitNote(width, textLen int, note string) (start int, shown string, ok bool) {
+	if note == "" || width <= 0 {
+		return 0, "", false
+	}
+	room := width - textLen - 1
+	if room < 4 {
+		return 0, "", false
+	}
+	nr := []rune(note)
+	if len(nr) > room {
+		nr = append(nr[:room-1], '…')
+	}
+	return width - len(nr), string(nr), true
 }
 
 // viewRow is one visual row in the buffer pane. A wrapped logical line

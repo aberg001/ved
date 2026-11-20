@@ -1095,16 +1095,24 @@ func (u *UI) draw() {
 	status := fmt.Sprintf(" %s%s | %d lines, %d words, %d chars | cmd %d/%d",
 		view.shown.Filename, modMark(u.list.modified(view.shown.Lines)), preview.NumLines(), preview.WordCount(),
 		preview.CharCount(), u.list.Cursor, len(u.list.Nodes))
+	// The command under the cursor carries its own note. A live error
+	// already replaces the status. A skipped w has no Msg, so the note
+	// does, and the bar turns red. The line keeps a short copy.
+	note := u.commandNote(u.list.Cursor, view.previewErr)
+	skipStatus := note != "" && view.shown.Msg == "" && !(view.differ && view.previewErr != "")
 	switch {
 	case view.differ && view.previewErr != "":
 		status = " " + view.previewErr
 	case view.shown.Msg != "":
 		status = " " + view.shown.Msg
+	case skipStatus:
+		status = " " + note
 	}
 	statusSt := tcell.StyleDefault.Background(tcell.ColorDarkBlue).Foreground(tcell.ColorWhite)
 	red := (view.differ && view.previewErr != "") ||
 		(view.shown.StickyErr != "" && strings.TrimSpace(status) == view.shown.StickyErr) ||
-		(!view.differ && view.nodeErr != "")
+		(!view.differ && view.nodeErr != "") ||
+		skipStatus
 	if red {
 		statusSt = tcell.StyleDefault.Background(tcell.ColorDarkRed).Foreground(tcell.ColorWhite).Bold(true)
 	}
@@ -1122,7 +1130,7 @@ func (u *UI) draw() {
 	// position when the edit line is on screen.
 	u.cursorRow = -1
 	u.cursorCol = textCol + u.editCol
-	u.drawCmdPane(statusRow+1, h-statusRow-1, w, textCol)
+	u.drawCmdPane(statusRow+1, h-statusRow-1, w, textCol, view.previewErr)
 
 	// editing cursor lives in the command pane
 	if u.cursorRow < 0 {
@@ -1153,49 +1161,94 @@ func cmdPaneHeight(total int) int {
 	return ph
 }
 
+// commandNote is the text for command i's first line.
+// The fresh line reports only a live preview error: a w typed there
+// will run on Enter, so it is not "not written". A real error wins
+// over the skip warning. An edit that has not been performed warns
+// about the text on screen, not the stored command.
+func (u *UI) commandNote(i int, previewErr string) string {
+	if i >= len(u.list.Nodes) {
+		return previewErr
+	}
+	n := &u.list.Nodes[i]
+	if i == u.list.Cursor && u.currentEdit() != n.Text {
+		if previewErr != "" {
+			return previewErr
+		}
+		line := ""
+		if len(u.editLines) > 0 {
+			line = u.editLines[0]
+		}
+		return skipNote(cmdLetter(line))
+	}
+	return nodeNote(n)
+}
+
+// nodeNote is the stored command's error, or the skip warning when
+// this text's effects were not performed.
+func nodeNote(n *Node) string {
+	if n.Err != "" {
+		return n.Err
+	}
+	if n.Ran {
+		return ""
+	}
+	return skipNote(cmdLetter(n.Text))
+}
+
 // drawCmdPane renders the command history with the editing cursor line.
 // textCol is the column where the command text starts, shared with the buffer.
-func (u *UI) drawCmdPane(top, height, width, textCol int) {
+// previewErr is the live error for the line under the cursor.
+func (u *UI) drawCmdPane(top, height, width, textCol int, previewErr string) {
 	s := u.screen
 	nodes := u.list.Nodes
 	cursor := u.list.Cursor
 	// Build display rows: each history command is one or more lines; the
-	// current edit occupies its position.
+	// current edit occupies its position. note is the first logical line only.
 	type prow struct {
 		prefix  string
 		content string
 		current bool
 		body    bool
+		note    string
 	}
 	var rows []prow
 	// editing cursor row (set while building the current command's rows)
 	editCursorRow := -1
-	num := 0 // visible command number (hidden rc commands don't count)
 	for i := 0; i <= len(nodes); i++ {
 		if i < len(nodes) && nodes[i].Hidden && i != cursor {
 			continue
-		}
-		if i < len(nodes) {
-			num++
 		}
 		if i == cursor {
 			// the command being edited (or the prompt) renders at its position
 			if u.appendMode && u.appendIdx == cursor-1 && cursor-1 < len(nodes) {
 				// collecting: stored body (minus first line) shown above,
-				// the first line comes as part of editLines[0]
+				// the first line comes as part of the open command
 				bodyLines := strings.Split(nodes[cursor-1].Text, "\n")[1:]
 				for _, l := range bodyLines {
-					rows = append(rows, prow{prefix: cmdGutter(textCol, 0, true), content: l, current: true, body: true})
+					rows = append(rows, prow{
+						prefix:  cmdGutter(textCol, cmdPrefix(l, true)),
+						content: l,
+						current: true,
+						body:    true,
+					})
 				}
 			}
 			for j, l := range u.editLines {
-				n := num
-				if i == len(nodes) {
-					n = num + 1 // prompt shows the next command's number
+				body := j > 0 || u.appendMode
+				note := ""
+				// The in-progress script line is body text. Its warning
+				// belongs on the stored command's first line.
+				if j == 0 && !u.appendMode {
+					note = u.commandNote(i, previewErr)
 				}
-				isBody := j > 0
-				body := u.appendMode || isBody
-				rows = append(rows, prow{prefix: cmdGutter(textCol, n, body), content: l, current: true, body: isBody})
+				rows = append(rows, prow{
+					prefix:  cmdGutter(textCol, cmdPrefix(l, body)),
+					content: l,
+					current: true,
+					body:    body,
+					note:    note,
+				})
 				if j == u.editRow {
 					editCursorRow = len(rows) - 1
 				}
@@ -1208,13 +1261,26 @@ func (u *UI) drawCmdPane(top, height, width, textCol int) {
 		c := nodes[i]
 		if u.appendMode && i == u.appendIdx {
 			// the collecting command's body is rendered by the append block
-			// below; only show its first line here.
+			// above; only show its first line here.
 			lines := strings.Split(c.Text, "\n")
-			rows = append(rows, prow{prefix: cmdGutter(textCol, num, false), content: lines[0], current: false})
+			rows = append(rows, prow{
+				prefix:  cmdGutter(textCol, cmdPrefix(lines[0], false)),
+				content: lines[0],
+				note:    nodeNote(&c),
+			})
 			continue
 		}
 		for j, l := range strings.Split(c.Text, "\n") {
-			rows = append(rows, prow{prefix: cmdGutter(textCol, num, j > 0), content: l, current: false, body: j > 0})
+			note := ""
+			if j == 0 {
+				note = nodeNote(&c)
+			}
+			rows = append(rows, prow{
+				prefix:  cmdGutter(textCol, cmdPrefix(l, j > 0)),
+				content: l,
+				body:    j > 0,
+				note:    note,
+			})
 		}
 	}
 	if wordWrap && width > 0 {
@@ -1230,10 +1296,16 @@ func (u *UI) drawCmdPane(top, height, width, textCol int) {
 				newCursor = len(expanded) + row
 				u.cursorCol = col
 			}
-			for _, ln := range lines {
+			for k, ln := range lines {
 				// displayLines already joined the gutter and the text,
-				// with a blank gutter on continuation rows.
-				expanded = append(expanded, prow{content: ln, current: pr.current, body: pr.body})
+				// with a blank gutter on continuation rows. The note
+				// stays on the first visual row and is painted over it,
+				// so a wrap does not treat the note as command text.
+				note := ""
+				if k == 0 {
+					note = pr.note
+				}
+				expanded = append(expanded, prow{content: ln, current: pr.current, body: pr.body, note: note})
 			}
 		}
 		rows = expanded
@@ -1281,7 +1353,11 @@ func (u *UI) drawCmdPane(top, height, width, textCol int) {
 		} else {
 			st = st.Foreground(theme.HistHint)
 		}
-		drawText(s, 0, top+r, width, pr.prefix+pr.content, st)
+		line := pr.prefix + pr.content
+		drawText(s, 0, top+r, width, line, st)
+		if start, shown, ok := fitNote(width, len([]rune(line)), pr.note); ok {
+			drawText(s, start, top+r, width, shown, tcell.StyleDefault.Foreground(theme.DelFg))
+		}
 	}
 }
 

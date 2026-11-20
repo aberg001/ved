@@ -70,8 +70,17 @@ func TestAppendKeepsDotAndPreviewsLive(t *testing.T) {
 	}
 	u.draw()
 	rows := screenRows(s, 80, 24)
-	if !containsRow(rows, "  > .") {
-		t.Fatalf("dot not in the command pane:\n%s", strings.Join(rows, "\n"))
+	if !containsRow(rows, "  > a") || !containsRow(rows, `  " NEW1`) || !containsRow(rows, `  " .`) {
+		t.Fatalf("command prefixes:\n%s", strings.Join(rows, "\n"))
+	}
+	var cols []int
+	for _, row := range rows {
+		if i := strings.Index(row, "NEW1"); i >= 0 {
+			cols = append(cols, i)
+		}
+	}
+	if len(cols) < 2 || cols[0] != cols[1] {
+		t.Fatalf("NEW1 columns %v\n%s", cols, strings.Join(rows, "\n"))
 	}
 	// The committed line is in the buffer once. The command pane shows it
 	// behind the body gutter, which does not start with the text.
@@ -256,4 +265,256 @@ func containsRow(rows []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func commandPane(rows []string, height int) []string {
+	top := height - cmdPaneHeight(height)
+	if top > len(rows) {
+		return nil
+	}
+	return rows[top:]
+}
+
+func statusBg(s tcell.SimulationScreen, height int) tcell.Color {
+	cells, w, _ := s.GetContents()
+	row := height - 1 - cmdPaneHeight(height)
+	_, bg, _ := cells[row*w].Style.Decompose()
+	return bg
+}
+
+func TestPerformedWriteStaysQuiet(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/out.txt"
+	u, s := newTestUI(t, path, []string{"alpha"})
+	u.typeText("w\n")
+	u.press(tcell.KeyUp)
+	if !u.list.Nodes[0].Ran {
+		t.Fatal("write did not run")
+	}
+	// A pruned write keeps Ran. Regenerating it must stay quiet.
+	u.list.Nodes[0].State = nil
+	u.draw()
+	if !u.list.Nodes[0].Ran {
+		t.Fatal("regenerating a write cleared Ran")
+	}
+	pane := commandPane(screenRows(s, 80, 24), 24)
+	found := false
+	for _, row := range pane {
+		if strings.Contains(row, "! w") {
+			found = true
+		}
+		if strings.Contains(row, "not written") {
+			t.Fatalf("performed write warned: %q\n%s", row, strings.Join(pane, "\n"))
+		}
+	}
+	if !found {
+		t.Fatalf("missing ! w:\n%s", strings.Join(pane, "\n"))
+	}
+	if strings.Contains(statusText(t, s, 24), "not written") {
+		t.Fatalf("status %q", statusText(t, s, 24))
+	}
+}
+
+func TestFreshWriteDoesNotWarn(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/out.txt"
+	u, s := newTestUI(t, path, []string{"alpha"})
+	u.editLines = []string{"w"}
+	u.editCol = 1
+	u.draw()
+	pane := commandPane(screenRows(s, 80, 24), 24)
+	found := false
+	for _, row := range pane {
+		if strings.Contains(row, "! w") {
+			found = true
+		}
+		if strings.Contains(row, "not written") {
+			t.Fatalf("fresh write warned: %q\n%s", row, strings.Join(pane, "\n"))
+		}
+	}
+	if !found {
+		t.Fatalf("missing ! w:\n%s", strings.Join(pane, "\n"))
+	}
+	if st := statusText(t, s, 24); strings.Contains(st, "not written") {
+		t.Fatalf("status %q", st)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("fresh line wrote the file: %v", err)
+	}
+}
+
+func TestSkippedWriteWarnsOnTheLine(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/out.txt"
+	u, s := newTestUI(t, path, []string{"alpha"})
+	u.list.insertStale(0, "w")
+	u.editLines = []string{"w"}
+	u.editCol = 1
+	u.draw()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("skipped write created the file: %v", err)
+	}
+	pane := commandPane(screenRows(s, 80, 24), 24)
+	found := false
+	for _, row := range pane {
+		if strings.Contains(row, "! w") && strings.HasSuffix(row, "not written") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing warning:\n%s", strings.Join(pane, "\n"))
+	}
+	if st := statusText(t, s, 24); !strings.Contains(st, "not written") {
+		t.Fatalf("status %q", st)
+	}
+	if bg := statusBg(s, 24); bg != tcell.ColorDarkRed {
+		t.Fatalf("status background %v", bg)
+	}
+	cells, w, _ := s.GetContents()
+	statusRow := 24 - 1 - cmdPaneHeight(24)
+	for r := statusRow + 1; r < 24; r++ {
+		text := screenRow(cells, w, r)
+		if !strings.HasSuffix(text, "not written") {
+			continue
+		}
+		c := cells[r*w+w-1]
+		fg, _, _ := c.Style.Decompose()
+		if fg != theme.DelFg {
+			t.Fatalf("note color %v", fg)
+		}
+		return
+	}
+	t.Fatal("warning row not found for color check")
+}
+
+func TestErrorSitsOnTheCommandLine(t *testing.T) {
+	u, s := newTestUI(t, "t.txt", []string{"alpha"})
+	if u.list.commitTail("bogus", false) {
+		t.Fatal("quit")
+	}
+	errText := u.list.Nodes[0].Err
+	if errText == "" {
+		t.Fatal("no error stored")
+	}
+	u.draw()
+	pane := commandPane(screenRows(s, 80, 24), 24)
+	found := false
+	for _, row := range pane {
+		if strings.Contains(row, "> bogus") && strings.HasSuffix(row, errText) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("error %q not on the line:\n%s", errText, strings.Join(pane, "\n"))
+	}
+}
+
+func TestFullRowDropsTheNote(t *testing.T) {
+	was := wordWrap
+	t.Cleanup(func() { wordWrap = was })
+	wordWrap = true
+
+	u, s := newTestUI(t, "t.txt", []string{"alpha"})
+	const width, height = 24, 16
+	s.SetSize(width, height)
+	long := "w" + strings.Repeat("x", 40)
+	u.list.insertStale(0, long)
+	u.editLines = []string{long}
+	u.draw()
+	pane := commandPane(screenRows(s, width, height), height)
+	joined := strings.Join(pane, "\n")
+	if strings.Contains(joined, "not written") || strings.Contains(joined, "…") {
+		t.Fatalf("note painted on a full row:\n%s", joined)
+	}
+	if !strings.Contains(joined, "! w") {
+		t.Fatalf("missing ! w:\n%s", joined)
+	}
+	if st := statusText(t, s, height); !strings.Contains(st, "not written") {
+		t.Fatalf("status %q\n%s", st, joined)
+	}
+}
+
+func TestSkipNoteStaysOnTheFirstLine(t *testing.T) {
+	u, s := newTestUI(t, "t.txt", []string{"alpha"})
+	u.list.insertStale(0, "w\nextra")
+	u.editLines = []string{"w", "extra"}
+	u.draw()
+	pane := commandPane(screenRows(s, 80, 24), 24)
+	var first, second string
+	for _, row := range pane {
+		if strings.Contains(row, "! w") {
+			first = row
+		}
+		if strings.Contains(row, "extra") {
+			second = row
+		}
+	}
+	if first == "" || !strings.HasSuffix(first, "not written") {
+		t.Fatalf("first %q\n%s", first, strings.Join(pane, "\n"))
+	}
+	if second == "" || !strings.Contains(second, `" extra`) || strings.Contains(second, "not written") {
+		t.Fatalf("second %q\n%s", second, strings.Join(pane, "\n"))
+	}
+}
+
+func TestUncommittedWriteWarns(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/out.txt"
+	u, s := newTestUI(t, path, []string{"alpha", "beta"})
+	u.typeText("1d\n")
+	u.press(tcell.KeyUp)
+	u.press(tcell.KeyCtrlU)
+	u.typeText("w")
+	u.draw()
+	pane := commandPane(screenRows(s, 80, 24), 24)
+	found := false
+	for _, row := range pane {
+		if strings.Contains(row, "! w") && strings.HasSuffix(row, "not written") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("edit did not warn:\n%s", strings.Join(pane, "\n"))
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("uncommitted write created the file: %v", err)
+	}
+	if u.list.Nodes[0].Text != "1d" {
+		t.Fatalf("stored command changed: %q", u.list.Nodes[0].Text)
+	}
+}
+
+func TestEditClearsLaterWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/out.txt"
+	u, s := newTestUI(t, path, []string{"alpha", "beta"})
+	u.typeText("1d\nw\n")
+	if !u.list.Nodes[1].Ran {
+		t.Fatal("write did not run")
+	}
+	u.press(tcell.KeyUp)
+	u.press(tcell.KeyUp)
+	u.press(tcell.KeyCtrlU)
+	u.typeText("2d")
+	u.press(tcell.KeyDown)
+	if u.list.Cursor != 1 || u.list.Nodes[0].Text != "2d" || u.list.Nodes[1].Ran {
+		t.Fatalf("cursor %d ran %v texts %q", u.list.Cursor, len(u.list.Nodes) > 1 && u.list.Nodes[1].Ran, nodeTexts(u.list))
+	}
+	u.draw()
+	pane := commandPane(screenRows(s, 80, 24), 24)
+	var wrote, deleted string
+	for _, row := range pane {
+		if strings.Contains(row, "! w") {
+			wrote = row
+		}
+		if strings.Contains(row, "2d") {
+			deleted = row
+		}
+	}
+	if wrote == "" || !strings.HasSuffix(wrote, "not written") {
+		t.Fatalf("later write %q\n%s", wrote, strings.Join(pane, "\n"))
+	}
+	if deleted == "" || strings.Contains(deleted, "not written") || !strings.Contains(deleted, "> 2d") {
+		t.Fatalf("delete row %q\n%s", deleted, strings.Join(pane, "\n"))
+	}
 }
