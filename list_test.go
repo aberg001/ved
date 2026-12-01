@@ -88,3 +88,72 @@ func TestHeaderEnterDoesNotWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func dirtyList() *StateList {
+	l := NewList("t.txt", []string{"alpha", "beta"})
+	if l.commitTail("1d", false) {
+		panic("delete quit")
+	}
+	return l
+}
+
+func TestSecondQuitQuitsDirtyBuffer(t *testing.T) {
+	l := dirtyList()
+	if l.commitTail("q", false) {
+		t.Fatal("first q quit")
+	}
+	if !l.WarnedQuit || !strings.Contains(l.tipState().Msg, "q again") {
+		t.Fatalf("warned %v msg %q", l.WarnedQuit, l.tipState().Msg)
+	}
+	l.Cursor = 0
+	l.afterMove(false)
+	l.Cursor = len(l.Nodes)
+	l.afterMove(true)
+	if !l.WarnedQuit {
+		t.Fatal("walking history cleared the warning")
+	}
+	if !l.commitTail("q", false) {
+		t.Fatal("second q stayed")
+	}
+}
+
+func TestOtherCommandMakesQuitWarnAgain(t *testing.T) {
+	l := dirtyList()
+	if l.commitTail("q", false) {
+		t.Fatal("first q quit")
+	}
+	if l.commitTail("p", false) {
+		t.Fatal("print quit")
+	}
+	if l.WarnedQuit {
+		t.Fatal("print left the warning set")
+	}
+	if l.commitTail("q", false) {
+		t.Fatal("q after print quit")
+	}
+	if !l.WarnedQuit || !strings.Contains(l.tipState().Msg, "q again") {
+		t.Fatalf("second warning %v msg %q", l.WarnedQuit, l.tipState().Msg)
+	}
+
+	if l.commitTail("bogus", false) {
+		t.Fatal("bogus quit")
+	}
+	if l.WarnedQuit {
+		t.Fatal("failed command left the warning set")
+	}
+
+	l.editNode(0, "2d")
+	l.WarnedQuit = true
+	l.editNode(0, "1d")
+	if l.WarnedQuit {
+		t.Fatal("history edit left the warning set")
+	}
+
+	l.WarnedQuit = true
+	if !l.undo() {
+		t.Fatal("undo")
+	}
+	if l.WarnedQuit {
+		t.Fatal("undo left the warning set")
+	}
+}

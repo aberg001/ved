@@ -66,6 +66,30 @@ func TestSplitShowsThePieces(t *testing.T) {
 	}
 }
 
+func TestQuitWarnsUntilAnotherCommand(t *testing.T) {
+	u, s := newTestUI(t, "t.txt", []string{"alpha", "beta"})
+	u.typeText("1d\nq\n")
+	if u.quit {
+		t.Fatal("first q quit")
+	}
+	u.draw()
+	if st := statusText(t, s, 24); !strings.Contains(st, "q again") {
+		t.Fatalf("status %q", st)
+	}
+	u.typeText("p\nq\n")
+	if u.quit {
+		t.Fatal("q after another command quit")
+	}
+	u.draw()
+	if st := statusText(t, s, 24); !strings.Contains(st, "q again") {
+		t.Fatalf("status after reset %q", st)
+	}
+	u.typeText("q\n")
+	if !u.quit {
+		t.Fatal("repeated q stayed")
+	}
+}
+
 func TestAppendKeepsDotAndPreviewsLive(t *testing.T) {
 	u, s := newTestUI(t, "t.txt", []string{"one", "two"})
 	u.typeText("a\nNEW1")

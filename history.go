@@ -237,6 +237,7 @@ func (l *StateList) editNode(i int, text string) {
 	if l.Nodes[i].Text == text && !l.Nodes[i].Stale && l.Nodes[i].State != nil {
 		return
 	}
+	l.forgetQuitWarning()
 	l.markStale(i, text)
 	l.materialize(i)
 }
@@ -274,6 +275,7 @@ func (l *StateList) insertStale(i int, text string) {
 	l.Nodes = append(l.Nodes, Node{})
 	copy(l.Nodes[i+1:], l.Nodes[i:])
 	l.Nodes[i] = Node{Text: text, Stale: true}
+	l.forgetQuitWarning()
 	for j := i; j < len(l.Nodes); j++ {
 		l.Nodes[j].Stale = true
 		l.Nodes[j].State = nil
@@ -351,6 +353,7 @@ func (l *StateList) undo() bool {
 	if cut < 0 {
 		return false
 	}
+	l.forgetQuitWarning()
 	l.Nodes = l.Nodes[:cut]
 	l.Cursor = len(l.Nodes)
 	return true
@@ -387,6 +390,10 @@ func (l *StateList) finishOpen(i int) bool {
 }
 
 func (l *StateList) runTail(parent EditState, text string) (Node, bool) {
+	// A second q quits. Any other command makes the next q warn again.
+	if cmdLetter(text) != 'q' {
+		l.forgetQuitWarning()
+	}
 	node := Node{Text: text}
 	next, effects, err := Apply(parent, text)
 	if err != nil {
@@ -446,6 +453,12 @@ func (l *StateList) honorQuit(st *EditState, class QuitClass, wrote bool) bool {
 		return true
 	}
 	return false
+}
+
+// forgetQuitWarning drops the "q again" acceptance. q itself does not call
+// this, so two q commands in a row still quit a dirty buffer.
+func (l *StateList) forgetQuitWarning() {
+	l.WarnedQuit = false
 }
 
 // modified reports whether the lines on screen differ from the last load or write.

@@ -545,7 +545,7 @@ var helpTopics = map[string]string{
 	"r":    "r [file] — read file and insert its lines after dot",
 	"e":    "e [file] — replace the buffer with the contents of file",
 	"f":    "f [file] — show or set the current filename",
-	"q":    "q — quit; warns if the buffer is modified (repeat to accept)",
+	"q":    "q — quit; warns if the buffer is modified; (repeat to force)",
 	"Q":    "Q — quit unconditionally, even if the buffer is modified",
 	".":    ". — address: the current line (dot); typed alone, prints it",
 	"$":    "$ — address: the last line of the buffer",
