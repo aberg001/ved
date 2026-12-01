@@ -46,6 +46,26 @@ func nodeTexts(l *StateList) []string {
 	return out
 }
 
+func TestSplitShowsThePieces(t *testing.T) {
+	u, s := newTestUI(t, "t.txt", []string{"a b c d"})
+	u.typeText("S/ /g\n")
+	u.press(tcell.KeyUp)
+	if got := strings.Join(u.list.Nodes[0].State.Lines, "|"); got != "a| |b| |c| |d" {
+		t.Fatalf("buffer %s", got)
+	}
+	u.draw()
+	rows := screenRows(s, 80, 24)
+	if !containsRow(rows, "  > S/ /g") {
+		t.Fatalf("prefix:\n%s", strings.Join(rows, "\n"))
+	}
+	buf := strings.Join(bufferRows(t, s, 24), "\n")
+	for _, want := range []string{"- a b c d", "+ a", "+ b", "+ c", "+ d"} {
+		if !strings.Contains(buf, want) {
+			t.Fatalf("missing %q:\n%s", want, buf)
+		}
+	}
+}
+
 func TestAppendKeepsDotAndPreviewsLive(t *testing.T) {
 	u, s := newTestUI(t, "t.txt", []string{"one", "two"})
 	u.typeText("a\nNEW1")

@@ -272,50 +272,27 @@ type subProg struct {
 	global bool
 }
 
-func compileSub(arg string) (subProg, error) {
-	if arg == "" {
-		return subProg{}, fmt.Errorf("s: missing pattern")
-	}
-	delim := arg[0]
-	rest := arg[1:]
-
-	// split on the first UNESCAPED delimiter; \\ escapes any char
-	split := func(s string) (field, remainder string, esc bool) {
-		var sb strings.Builder
-		for i := 0; i < len(s); i++ {
-			if s[i] == '\\' && i+1 < len(s) {
-				// keep the escape pair as-is; translation happens later
-				sb.WriteByte('\\')
-				sb.WriteByte(s[i+1])
-				i++
-				continue
-			}
-			if s[i] == delim {
-				return sb.String(), s[i+1:], true
-			}
-			sb.WriteByte(s[i])
+// cutDelim reads one field up to an unescaped delimiter.
+// A backslash pair is kept intact for the later translation.
+func cutDelim(s string, delim byte) (field, rest string, ended bool) {
+	var sb strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			sb.WriteByte('\\')
+			sb.WriteByte(s[i+1])
+			i++
+			continue
 		}
-		return sb.String(), s, false
+		if s[i] == delim {
+			return sb.String(), s[i+1:], true
+		}
+		sb.WriteByte(s[i])
 	}
+	return sb.String(), s, false
+}
 
-	pat, tail, patEnded := split(rest)
-	repl, flags, ended := split(tail)
-	if !patEnded {
-		// still typing the pattern: replacement is nothing yet
-		repl, flags = "", ""
-	} else if !ended {
-		// still being typed: pattern complete, replacement is whatever
-		// is on screen so far, no flags yet
-		flags = ""
-	}
-
-	if pat == "" {
-		return subProg{}, fmt.Errorf("s: empty pattern")
-	}
-	global := strings.Contains(flags, "g")
-
-	// ed pattern escapes -> Go regexp escapes: \<delim> is a literal delim
-	// (and \\c for any other c stays an escape for c)
+// compileUserPattern compiles an ed pattern. \<delim> is a literal delimiter.
+func compileUserPattern(pat string, delim byte) (*regexp.Regexp, error) {
 	var pb strings.Builder
 	for i := 0; i < len(pat); i++ {
 		if pat[i] == '\\' && i+1 < len(pat) {
@@ -330,7 +307,33 @@ func compileSub(arg string) (subProg, error) {
 			pb.WriteByte(pat[i])
 		}
 	}
-	re, err := regexp.Compile(pb.String())
+	return regexp.Compile(pb.String())
+}
+
+func compileSub(arg string) (subProg, error) {
+	if arg == "" {
+		return subProg{}, fmt.Errorf("s: missing pattern")
+	}
+	delim := arg[0]
+	rest := arg[1:]
+
+	pat, tail, patEnded := cutDelim(rest, delim)
+	repl, flags, ended := cutDelim(tail, delim)
+	if !patEnded {
+		// still typing the pattern: replacement is nothing yet
+		repl, flags = "", ""
+	} else if !ended {
+		// still being typed: pattern complete, replacement is whatever
+		// is on screen so far, no flags yet
+		flags = ""
+	}
+
+	if pat == "" {
+		return subProg{}, fmt.Errorf("s: empty pattern")
+	}
+	global := strings.Contains(flags, "g")
+
+	re, err := compileUserPattern(pat, delim)
 	if err != nil {
 		return subProg{}, err
 	}
@@ -399,6 +402,93 @@ func doSubstitute(b *Buffer, arg string, l1, l2 int) error {
 	return nil
 }
 
+// compileSplit parses S/pattern/[gi]. There is no replacement.
+// A missing closing delimiter is the pattern typed so far, with no flags.
+// i compiles the pattern case-insensitive. The matched text keeps its case.
+func compileSplit(arg string) (*regexp.Regexp, bool, error) {
+	if arg == "" {
+		return nil, false, fmt.Errorf("S: missing pattern")
+	}
+	delim := arg[0]
+	pat, tail, patEnded := cutDelim(arg[1:], delim)
+	flags := ""
+	if patEnded {
+		flags, _, _ = cutDelim(tail, delim)
+	}
+	if pat == "" {
+		return nil, false, fmt.Errorf("S: empty pattern")
+	}
+	if strings.Contains(flags, "i") {
+		pat = "(?i)" + pat
+	}
+	re, err := compileUserPattern(pat, delim)
+	if err != nil {
+		return nil, false, err
+	}
+	return re, strings.Contains(flags, "g"), nil
+}
+
+// splitLine breaks line into before, match, and after.
+// Empty ends are left out. The match is kept. A zero-width match is
+// skipped. Without global only the first real match is used.
+// nil means the line would not change.
+func splitLine(line string, re *regexp.Regexp, global bool) []string {
+	var spans [][]int
+	for _, loc := range re.FindAllStringIndex(line, -1) {
+		if loc[1] <= loc[0] {
+			continue
+		}
+		spans = append(spans, loc)
+		if !global {
+			break
+		}
+	}
+	if len(spans) == 0 {
+		return nil
+	}
+	var parts []string
+	pos := 0
+	for _, loc := range spans {
+		if loc[0] > pos {
+			parts = append(parts, line[pos:loc[0]])
+		}
+		parts = append(parts, line[loc[0]:loc[1]])
+		pos = loc[1]
+	}
+	if pos < len(line) {
+		parts = append(parts, line[pos:])
+	}
+	if len(parts) < 2 {
+		return nil
+	}
+	return parts
+}
+
+// doSplit replaces each addressed line with the pieces of splitLine.
+// Lines that do not split stay as they are. The returned lines are the
+// whole addressed span. An address where nothing splits is "no match".
+func doSplit(b *Buffer, arg string, l1, l2 int) ([]string, error) {
+	re, global, err := compileSplit(arg)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	changed := false
+	for i := l1; i <= l2; i++ {
+		parts := splitLine(b.Lines[i-1], re, global)
+		if parts == nil {
+			out = append(out, b.Lines[i-1])
+			continue
+		}
+		changed = true
+		out = append(out, parts...)
+	}
+	if !changed {
+		return nil, fmt.Errorf("no match")
+	}
+	return out, nil
+}
+
 // isSpaceByte reports whether b is a space or tab.
 func isSpaceByte(b byte) bool { return b == ' ' || b == '\t' }
 
@@ -446,6 +536,7 @@ var helpTopics = map[string]string{
 	"m":    "[addr[,addr]] m dest — move lines after the destination address",
 	"t":    "[addr[,addr]] t dest — copy (transfer) lines after the destination",
 	"s":    "[addr[,addr]] s/pat/repl/[g] — substitute; 'g' replaces every match",
+	"S":    "[addr[,addr]] S/pat/[gi] — split around matches; g all, i ignore case",
 	"p":    "[addr[,addr]] p — print the addressed lines (sets dot)",
 	"n":    "[addr[,addr]] n — print lines with line numbers",
 	"=":    "= — print the line number of the addressed line (default: last)",

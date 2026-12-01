@@ -40,6 +40,67 @@ func TestSubstituteAndAddress(t *testing.T) {
 	eq(t, st.Lines, []string{"Alpha", "betA", "gAmma"})
 }
 
+func TestSplitLines(t *testing.T) {
+	st := runScript(t, "a b c d\n", []string{"S/ /g"})
+	eq(t, st.Lines, []string{"a", " ", "b", " ", "c", " ", "d"})
+	if st.Dot != 7 {
+		t.Fatalf("global dot %d", st.Dot)
+	}
+
+	st = runScript(t, "a b c d\n", []string{"S/ /"})
+	eq(t, st.Lines, []string{"a", " ", "b c d"})
+	if st.Dot != 3 {
+		t.Fatalf("first-match dot %d", st.Dot)
+	}
+
+	// Unaddressed S uses dot, which starts on the last line.
+	st = runScript(t, "keep\na b\n", []string{"S/ /"})
+	eq(t, st.Lines, []string{"keep", "a", " ", "b"})
+	if st.Dot != 4 {
+		t.Fatalf("dot line %d", st.Dot)
+	}
+
+	st = runScript(t, "a b\nzzz\nc d\n", []string{"1,3S/ /"})
+	eq(t, st.Lines, []string{"a", " ", "b", "zzz", "c", " ", "d"})
+	if st.Dot != 7 {
+		t.Fatalf("range dot %d", st.Dot)
+	}
+
+	st = runScript(t, "abc\n", []string{"S/b/"})
+	eq(t, st.Lines, []string{"a", "b", "c"})
+
+	st = runScript(t, "a  b\n", []string{"S/ /g"})
+	eq(t, st.Lines, []string{"a", " ", " ", "b"})
+
+	st = runScript(t, "xxayy\n", []string{"S/a*/"})
+	eq(t, st.Lines, []string{"xx", "a", "yy"})
+
+	st = runScript(t, "ab\n", []string{"S#[ab]#g"})
+	eq(t, st.Lines, []string{"a", "b"})
+
+	st = runScript(t, "aBc\n", []string{"S/b/i"})
+	eq(t, st.Lines, []string{"a", "B", "c"})
+	st = runScript(t, "aBa\n", []string{"S/A/i"})
+	eq(t, st.Lines, []string{"a", "Ba"})
+	st = runScript(t, "aBa\n", []string{"S/A/gi"})
+	eq(t, st.Lines, []string{"a", "B", "a"})
+	st = runScript(t, "aBa\n", []string{"S/A/ig"})
+	eq(t, st.Lines, []string{"a", "B", "a"})
+}
+
+func TestSplitNoMatch(t *testing.T) {
+	base := EditState{Lines: []string{"abc", "bbb"}, Dot: 1, Marks: map[byte]int{}}
+	for _, c := range []string{"S/zzz/", "S/abc/", "S", "S//", "2S/a*/g", "99S/a/", "S/B/"} {
+		_, _, err := Apply(base, c)
+		if err == nil {
+			t.Fatalf("%s succeeded", c)
+		}
+	}
+	// A zero-width-only pattern does not split. A real match still does.
+	st := runScript(t, "bbb\nxxayy\n", []string{"2S/a*/g"})
+	eq(t, st.Lines, []string{"bbb", "xx", "a", "yy"})
+}
+
 func TestAppendBody(t *testing.T) {
 	st := runScript(t, "one\n", []string{"2a\ntwo\n.", "1i\nzero\n."})
 	eq(t, st.Lines, []string{"zero", "one", "two"})
