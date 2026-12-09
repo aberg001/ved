@@ -266,10 +266,12 @@ func checkDest(dest int, b *Buffer) error {
 // subProg is one compiled substitute, shared by the engine and the pane.
 // A missing closing delimiter is still a program: the pattern deletes
 // until the replacement is typed, and flags stay empty until their delimiter.
+// nth is the 1-based match to replace when global is false.
 type subProg struct {
 	re     *regexp.Regexp
 	repl   string
 	global bool
+	nth    int
 }
 
 // cutDelim reads one field up to an unescaped delimiter.
@@ -331,16 +333,22 @@ func compileSub(arg string) (subProg, error) {
 	if pat == "" {
 		return subProg{}, fmt.Errorf("s: empty pattern")
 	}
-	global := strings.Contains(flags, "g")
+	global, nth, insensitive, err := parseSubFlags(flags)
+	if err != nil {
+		return subProg{}, err
+	}
+	if insensitive {
+		pat = "(?i)" + pat
+	}
 
 	re, err := compileUserPattern(pat, delim)
 	if err != nil {
 		return subProg{}, err
 	}
 
-	// ed replacement -> Go replacement: \\d -> \\d stays (Go uses $n),
-	// \\n (backslash-n in source) -> \\n, & -> $0, \\& -> &, \\<delim> -> delim,
-	// \\c -> c for other c
+	// ed replacement -> Go replacement: \1-\9 -> $n, & -> $0, \& -> &,
+	// \<delim> -> delim, \n -> a real newline (the line splits there),
+	// \t stays the two characters \ and t, \c -> c for other c.
 	var rb strings.Builder
 	for i := 0; i < len(repl); i++ {
 		if repl[i] == '\\' && i+1 < len(repl) {
@@ -351,7 +359,7 @@ func compileSub(arg string) (subProg, error) {
 			case c == '&':
 				rb.WriteByte('&')
 			case c == 'n':
-				rb.WriteString("\\n")
+				rb.WriteByte('\n')
 			case c == 't':
 				rb.WriteString("\\t")
 			case c >= '0' && c <= '9':
@@ -367,39 +375,91 @@ func compileSub(arg string) (subProg, error) {
 			rb.WriteByte(repl[i])
 		}
 	}
-	return subProg{re: re, repl: rb.String(), global: global}, nil
+	return subProg{re: re, repl: rb.String(), global: global, nth: nth}, nil
 }
 
-// applySubLine rewrites one line. Without g, only the first match is replaced.
-// The result equals the line when nothing matches.
+// parseSubFlags reads a Perl-style flag string. g and i may sit anywhere.
+// Digits, wherever they sit, are one count: i3 and 3i are the third match.
+// g together with a count is an error. Any other letter is ignored.
+func parseSubFlags(flags string) (global bool, nth int, insensitive bool, err error) {
+	nth = 1
+	var digits string
+	for i := 0; i < len(flags); i++ {
+		c := flags[i]
+		switch {
+		case c == 'g':
+			global = true
+		case c == 'i':
+			insensitive = true
+		case c >= '0' && c <= '9':
+			digits += string(c)
+		}
+	}
+	if global && digits != "" {
+		return false, 0, false, fmt.Errorf("s: g and a number")
+	}
+	if digits == "" {
+		return global, nth, insensitive, nil
+	}
+	n, conv := strconv.Atoi(digits)
+	if conv != nil || n < 1 {
+		return false, 0, false, fmt.Errorf("s: bad count")
+	}
+	return global, n, insensitive, nil
+}
+
+// applySubLine rewrites one line. g replaces every match. Otherwise only
+// match number nth is replaced, counting the same left-to-right matches g
+// walks. The result equals the line when that match is absent.
 func applySubLine(line string, p subProg) string {
 	if p.global {
 		return p.re.ReplaceAllString(line, p.repl)
 	}
-	loc := p.re.FindStringIndex(line)
-	if loc == nil {
+	locs := nthLocs(line, p)
+	if len(locs) == 0 {
 		return line
 	}
+	loc := locs[0]
 	return line[:loc[0]] + p.re.ReplaceAllString(line[loc[0]:loc[1]], p.repl) + line[loc[1]:]
 }
 
-func doSubstitute(b *Buffer, arg string, l1, l2 int) error {
+// nthLocs returns the one match a non-global substitute replaces.
+// The count is 1-based along FindAll's non-overlapping sequence.
+func nthLocs(line string, p subProg) [][]int {
+	n := p.nth
+	if n < 1 {
+		n = 1
+	}
+	all := p.re.FindAllStringSubmatchIndex(line, n)
+	if len(all) < n {
+		return nil
+	}
+	return [][]int{all[n-1]}
+}
+
+// doSubstitute rewrites [l1, l2]. A newline in the replacement splits that
+// line. Lines that do not change are kept. The returned slice replaces the
+// whole span; pieces are not scanned again.
+func doSubstitute(b *Buffer, arg string, l1, l2 int) ([]string, error) {
 	p, err := compileSub(arg)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	count := 0
+	var out []string
+	changed := false
 	for i := l1; i <= l2; i++ {
 		nl := applySubLine(b.Lines[i-1], p)
-		if nl != b.Lines[i-1] {
-			b.Lines[i-1] = nl
-			count++
+		if nl == b.Lines[i-1] {
+			out = append(out, nl)
+			continue
 		}
+		changed = true
+		out = append(out, strings.Split(nl, "\n")...)
 	}
-	if count == 0 {
-		return fmt.Errorf("no match")
+	if !changed {
+		return nil, fmt.Errorf("no match")
 	}
-	return nil
+	return out, nil
 }
 
 // compileSplit parses S/pattern/[gi]. There is no replacement.
@@ -535,7 +595,7 @@ var helpTopics = map[string]string{
 	"d":    "[addr[,addr]] d — delete the addressed lines",
 	"m":    "[addr[,addr]] m dest — move lines after the destination address",
 	"t":    "[addr[,addr]] t dest — copy (transfer) lines after the destination",
-	"s":    "[addr[,addr]] s/pat/repl/[g] — substitute; 'g' replaces every match",
+	"s":    "[addr[,addr]] s/pat/repl/[giN] — g all, i ignore case, N the Nth; \\n splits",
 	"S":    "[addr[,addr]] S/pat/[gi] — split around matches; g all, i ignore case",
 	"p":    "[addr[,addr]] p — print the addressed lines (sets dot)",
 	"n":    "[addr[,addr]] n — print lines with line numbers",

@@ -294,11 +294,12 @@ func applyTo(st *EditState, effects *[]Effect, text string) error {
 			return fail(st, "address out of range")
 		}
 		b := &Buffer{Lines: st.Lines}
-		if err := doSubstitute(b, arg, l1, l2); err != nil {
+		out, err := doSubstitute(b, arg, l1, l2)
+		if err != nil {
 			return sticky(st, err)
 		}
-		st.Lines = b.Lines
-		st.Dot = l2
+		replaceLines(st, effects, l1, l2, out)
+		st.Dot = l1 + len(out) - 1
 	case 'S':
 		if l1 < 1 || l2 > len(st.Lines) {
 			return fail(st, "address out of range")

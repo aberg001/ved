@@ -104,6 +104,9 @@ func TestInlineSubMatchesEngine(t *testing.T) {
 		{"s/a*/X/g", []string{"b", "aa", ""}},
 		{"s/é/e/g", []string{"café été"}},
 		{"%s/a/b/", []string{"a", "xa", "z"}},
+		{"s/hi/bye/3", []string{"hi hi hi hi"}},
+		{"s/hi/bye/3i", []string{"hi hI HI hi"}},
+		{"s/hi/bye/gi", []string{"Hi hI"}},
 	}
 	for _, c := range cases {
 		st := EditState{Lines: append([]string(nil), c.lines...), Dot: len(c.lines)}
@@ -115,9 +118,22 @@ func TestInlineSubMatchesEngine(t *testing.T) {
 			}
 			continue
 		}
+		if strings.Contains(prog.repl, "\n") {
+			if ok {
+				t.Fatalf("%s newline replacement drew inline", c.cmd)
+			}
+			continue
+		}
 		if !ok {
 			for i, line := range c.lines {
-				if applySubLine(line, prog) != line && inSubRange(st, c.cmd, i+1) {
+				got := line
+				if inSubRange(st, c.cmd, i+1) {
+					got = applySubLine(line, prog)
+				}
+				if strings.Contains(got, "\n") {
+					continue
+				}
+				if got != line {
 					t.Fatalf("%s line %d changed but no inline row", c.cmd, i+1)
 				}
 			}
@@ -243,6 +259,32 @@ func TestSubstituteDrawsOnOneLine(t *testing.T) {
 	}
 	if strings.Contains(joined, "  - ") || strings.Contains(joined, "  + ") {
 		t.Fatalf("range became a line diff:\n%s", joined)
+	}
+}
+
+func TestNthSubHighlightsOnlyThatMatch(t *testing.T) {
+	st := EditState{Lines: []string{"hi hi hi hi"}, Dot: 1}
+	rows, ok := substituteRows(st, "s/hi/bye/3", nil)
+	if !ok || rows[0].text != "hi hi hibye hi" {
+		t.Fatalf("ok=%v text %q", ok, rowText(rows))
+	}
+	if fgRun(rows[0], "hibye") != "rrggg" {
+		t.Fatalf("spans %q", fgRun(rows[0], "hibye"))
+	}
+}
+
+func TestSubstituteNewlineDrawsAsDiff(t *testing.T) {
+	const height = 16
+	s, _ := drawUI(t, []string{"hello world"}, "p", 1, "s/ /\\n/")
+	rows, ok := substituteRows(EditState{Lines: []string{"hello world"}, Dot: 1}, "s/ /\\n/", nil)
+	if ok || rows != nil {
+		t.Fatal("a newline replacement stays off the inline view")
+	}
+	joined := strings.Join(bufferRows(t, s, height), "\n")
+	for _, want := range []string{"- hello world", "+ hello", "+ world"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q:\n%s", want, joined)
+		}
 	}
 }
 

@@ -9,9 +9,10 @@ import (
 
 // substituteRows draws an s command in place. Each match stays on its line:
 // the old text in red, then the replacement in green. Without g only the
-// first match is called out. ok is false when the text is not a substitute,
-// does not compile, addresses nothing, or changes no line. The caller then
-// keeps the ordinary before/after diff.
+// numbered match is called out, which is the first when no number is given.
+// ok is false when the text is not a substitute, does not compile, addresses
+// nothing, changes no line, or the replacement contains a newline. A split
+// uses the ordinary before/after diff.
 func substituteRows(parent EditState, cmd string, syn *Syntax) ([]rline, bool) {
 	if strings.TrimSpace(cmd) == "" {
 		return nil, false
@@ -23,6 +24,9 @@ func substituteRows(parent EditState, cmd string, syn *Syntax) ([]rline, bool) {
 	}
 	prog, err := compileSub(arg)
 	if err != nil {
+		return nil, false
+	}
+	if strings.Contains(prog.repl, "\n") {
 		return nil, false
 	}
 	del := tcell.StyleDefault.Foreground(tcell.ColorRed)
@@ -79,12 +83,13 @@ func substituteSpan(st *EditState, text string) (arg string, l1, l2 int, ok bool
 // inlineSubLine lays the matches of one line end to end. A match whose
 // replacement is identical stays plain. The whole match is one red span
 // and the whole replacement one green span, including letters they share.
+// Without g, only the numbered match is laid out.
 func inlineSubLine(line string, p subProg, syn *Syntax, plain, del, add tcell.Style) (string, []tcell.Style, bool) {
 	var locs [][]int
 	if p.global {
 		locs = p.re.FindAllStringSubmatchIndex(line, -1)
-	} else if loc := p.re.FindStringSubmatchIndex(line); loc != nil {
-		locs = [][]int{loc}
+	} else {
+		locs = nthLocs(line, p)
 	}
 	if len(locs) == 0 {
 		return line, nil, false
