@@ -1,0 +1,55 @@
+Things to fix:
+- *done* Substitute command breaks on escaped delimiters and doesn't unescape \&; fixed with a scanner-aware parser (pattern+replacement), &->match, \& literal, \1..\9 backrefs, live typing without trailing delimiter
+- *done* Long lines crash the editor (froze styling/status; fixed by styling only visible cols)
+- *done* Crash on 2026-09-17.md edits (multi-line 'c' folded wrong during modified-flag replay -> stale dot panic; also replay now keeps its own dot and Q commits immediately)
+- *done* Move/copy diff misleading: 1,3m4 rendered as "four moved" because minimal diff ignores intent; now engine records MoveInfo (m/t) and preview recolors the moved block teal with arrow marks; "moved/copied X after Y" now survives commit in status line; m/t no longer clear LastMsg in recomputeModified
+- *done* Moving lines near end of file (e.g. "1,3m5", "1m6"): engine+TUI verified correct; real bug was m/t accepting out-of-range destinations (silently clamped, dot past EOF) -- now rejected, tests in move_dest_test.go
+- *done* Diff line numbers were wrong after a deletion (gutter showed preview-row index): now deletions keep their pre-edit numbers, all other rows post-edit numbers, so numbers are always true
+- *done* Teal highlight not showing in builds: two causes fixed -- base replay wiped the engine's move hint before draw read it (reordered previewBuffer), and overlay math shifted the block when dest was before the source range (overlayMove unit tests)
+- *done* backslash escaping in s (and maybe other places) not working: eg. s/foo/bar\/baz/ 
+- *done* 'up' in an append buffer loses un-committed typing (fixed: Up folds the in-progress line into the collecting command, empty line not folded)
+- *done* "wq" implemented: writes buffer then quits; failed write does not quit. Fixed arg parsing so "wq file" works (previously arg for multi-char command words ate the rest).
+- *done* a/i don't show edits in the buffer in real-time, but 'up' into their text does; fixed by folding the in-progress line into the collecting command for the preview while typing
+- *done* tests in ./test with a runner (bash test/run.sh): Go unit tests + 10 pty e2e tests
+- *done* LineStyles returns per-rune styles but callers index by byte offset (multibyte text misaligns highlighting)
+- *done* diff char-by-char within lines: DiffRunes (rune-level LCS) + pairStyles; s preview tints only changed runs, shared text stays plain; e2e test 10; also fixed t/m crash on an empty buffer
+Open, in the order to do them:
+
+Editing gets stuck or a basic motion fails:
+- *done* Long lines wrap at whitespace in the buffer and the command pane. :set wordwrap / :set nowrap. On by default.
+- *done* Suspend (ctrl-z) works more than once. The screen uses tcell Suspend/Resume, because Fini runs only once, and the tty is handed to the shell's process group before SIGTSTP.
+- *done* A search address can omit the closing delimiter, as in ed. /foo and ?foo move dot to the match.
+
+- *done* The pane should say what the command will do (not what it did). Once the user starts a new line, the buffer should be clean.  The idea is to show the effect of the command that the cursor is on. E.g. if the cursor is on an empty line, there is nothing to show.
+- *done* Unless the user is near the top or bottom of the file, try to keep 'dot' centered in the buffer.  For commands that will modify more than one line, show the first and last modification, and if necessary put e.g. ". . . 5 more changes . . ." in between.
+- *done* move the diff "+/-" indicators into the gutter so the inserted text lines up correctly. Buffer text and command text start in the same column.
+- *done* s command should show contiguous diffs in the same line for the match/replacement.  Show the old text in red, new text in green, not as a line delete followed by a line addition.
+- *done* (via explanation -- there is an extra line in the command window that puts us in a 'historic' mode.) There is a bug I've seen twice in long editing sessions where "w" and "q" stop working.  Maybe a stale state flag in the live vs. replay code?
+- *done* (fixed via some other work) The additional lines in a/c/i text don't work in an intuitive way. All the lines should show as new until the '.' is entered.
+- *done* change error reporting to be attached to the line in the command window. For !/e/E/w/W/: commands show a warning if they are skipped because we're in historic mode.  Show the error/warning right justified on the same line.
+- *done* Change line prefixes in command window: '>' for normal commands, '"' for a/c/i text, '!' for !/e/E/w/W/: commands. Make sure that text in buffer aligns vertically with text in the a/c/i commands.
+- *done* With a dirty buffer, 'q' warns, then 'q' again quits.  If I do a different editing command between, it should clear the "user has been warned" flag and warn again.
+
+Small commands, each one independent:
+- *done* s/ /\n/ should split a line containing a space into two lines even though that's not how ed works.
+- *done* (already worked) s/foo/"&"/ changes 'foo' to '"foo"'. s/f(oo)/\1&/ changes 'foo' to 'oofoo'. `(` starts a group; `\(` is a literal parenthesis.
+- *done* s/// modifiers, strung together like Perl. `i` ignores case. A number is the nth match, so s/hi/bye/3i replaces the third hi, hI, Hi, or HI with bye. `g` already replaces every match.
+- *done* In s///, a bare `$` in the replacement should be literal, as in ed, so s/%foo/$foo changes the hash to a scalar. `\$` should pass a `$` through to Go, so s/%foo/\$foo is the named capture. `&` and `\1`..\9 still expand. The old `$$` workaround would then insert two dollar signs.
+- implement z and Z to preview next/previous screen (like pgup/dn).  Repeated zzz shows three screens down.
+- change help reporting to take over the buffer window until the user leaves that line. Spell out where a pattern differs from ed. `(` starts a group and `\(` is a literal parenthesis, the reverse of ed. The command shows the effect immediately, so this is learnable, but help should say it.
+- Add keystroke ctrl-x to "re-Execute" a !/e/E/w/W/: command
+- Add a check each time the user starts to enter a new command that checks if the file has been modified.  If so show it boldly -- like a red status bar.
+
+Larger, after the pane is settled:
+- *done* Entering "1a<cr><cr>.<cr>" should add a new, blank line 2.  Instead it's a no-op.
+- add a '|' command to run text through a sub-shell.  e.g. "1,3|sort" would sort lines 1-3 via /usr/bin/sort
+- *done* Add a 'S' command to split lines.  Takes a regex, like 's' and splits the line into multiple lines: text before the match (if any), the match, text after the match (if any).  A 'g' modifier could make many new lines, e.g."S/ /g" on 'a b c d' would change dot to seven lines, ['a', ' ', 'b', ' ', 'c', ' ', 'd']
+- :set lightmode/darkmode: palette and :set exist and the history pane uses them. Buffer, diff, and status colors are still hardcoded.
+- :eval foo <args> -- invoke executable foo, then execute as commands each line of its output.  With an address range, send the range to stdin.
+- :foo <args> -- if not an intrinsic command, search the path for an executable 'ved-foo' and invoke that with the rest of the line as arguments. Set environment variables for dot, start and end addresses (if provided) and then pipe the whole file into stdin and replace the buffer with whatever it gets from stdout.  Retain dot after, if it's within range.
+- syntax highlighting. The highlighter exists; it loads only from /rool-drive/ved/syntax.conf.
+- smart completion
+- Implement a graphical version (via shell app?) so it can be launched as an app, like gvim/mvim.
+
+Later, after living with the plain-text command window:
+- "a<cr>111<cr>222<cr>.<cr><up><up><up><up><left>i<cr>xxx<cr>yyy<cr>.<cr>zzz<down><down><down>" puts both "." and "zzz" into the buffer as text. A line after "." should be the next command, not more body text. Replacing "zzz" with "1s/xxx/bbb/" should run that substitute on the buffer the insert produced. "." stays visible as the last line of the insert. Not changed yet.
