@@ -17,6 +17,14 @@ func TestSubstituteEscaping(t *testing.T) {
 		{"s/o/\\t/", "foo", "f\\to"},
 		{"s/a/X/g", "aa", "XX"},
 		{"s/a/X/", "aa", "Xa"},
+		{"s/%foo/$foo/", "%foo", "$foo"},
+		{"s/%foo/$$foo/", "%foo", "$$foo"},
+		{"s/%(?P<foo>foo)/\\$foo/", "%foo", "foo"},
+		{"s/%foo/\\$foo/", "%foo", ""},
+		{"s/a/$&/", "a", "$a"},
+		{"s/a/&$/", "a", "a$"},
+		{"s/(f)(o)/$1/", "fo", "$1"},
+		{"s$%foo$\\$foo$", "%foo", "$foo"},
 	}
 	for _, c := range cases {
 		st := EditState{Lines: []string{c.before}, Dot: 1}

@@ -349,13 +349,20 @@ func compileSub(arg string) (subProg, error) {
 	// ed replacement -> Go replacement: \1-\9 -> $n, & -> $0, \& -> &,
 	// \<delim> -> delim, \n -> a real newline (the line splits there),
 	// \t stays the two characters \ and t, \c -> c for other c.
+	// A bare $ is literal, so it is written as $$ for Go. \$ passes one
+	// $ through, which is how a named capture is spelled. The $ written
+	// for & and \1-\9 is Go's own marker and is not doubled.
 	var rb strings.Builder
 	for i := 0; i < len(repl); i++ {
 		if repl[i] == '\\' && i+1 < len(repl) {
 			c := repl[i+1]
 			switch {
 			case c == delim:
-				rb.WriteRune(rune(delim))
+				if delim == '$' {
+					rb.WriteString("$$")
+				} else {
+					rb.WriteRune(rune(delim))
+				}
 			case c == '&':
 				rb.WriteByte('&')
 			case c == 'n':
@@ -365,12 +372,16 @@ func compileSub(arg string) (subProg, error) {
 			case c >= '0' && c <= '9':
 				rb.WriteByte('$')
 				rb.WriteByte(c)
+			case c == '$':
+				rb.WriteByte('$')
 			default:
 				rb.WriteByte(c)
 			}
 			i++
 		} else if repl[i] == '&' {
 			rb.WriteString("$0")
+		} else if repl[i] == '$' {
+			rb.WriteString("$$")
 		} else {
 			rb.WriteByte(repl[i])
 		}

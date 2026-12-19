@@ -107,6 +107,8 @@ func TestInlineSubMatchesEngine(t *testing.T) {
 		{"s/hi/bye/3", []string{"hi hi hi hi"}},
 		{"s/hi/bye/3i", []string{"hi hI HI hi"}},
 		{"s/hi/bye/gi", []string{"Hi hI"}},
+		{"s/%foo/$foo/", []string{"%foo"}},
+		{"s/%(?P<foo>foo)/\\$foo/", []string{"%foo"}},
 	}
 	for _, c := range cases {
 		st := EditState{Lines: append([]string(nil), c.lines...), Dot: len(c.lines)}
