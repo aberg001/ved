@@ -51,6 +51,8 @@ Larger, after the pane is settled:
 - syntax highlighting. The highlighter exists; it loads only from /rool-drive/ved/syntax.conf.
 - smart completion
 - Implement a graphical version (via shell app?) so it can be launched as an app, like gvim/mvim.
+- There's a weird visual jump when using a command like "1i" on a recently opened file.  Dot is at $, after typing "1" the highlight moves to the top but once "i" is pressed it moves back to the bottom and stays there until some text is entered.
+- It would be nice to grab mouse scroll events to be able to scroll up/down in both the buffer window and the command window.  Using mouse click to reposition dot or the edit cursor would be handy also.
 
 Later, after living with the plain-text command window:
 - "a<cr>111<cr>222<cr>.<cr><up><up><up><up><left>i<cr>xxx<cr>yyy<cr>.<cr>zzz<down><down><down>" puts both "." and "zzz" into the buffer as text. A line after "." should be the next command, not more body text. Replacing "zzz" with "1s/xxx/bbb/" should run that substitute on the buffer the insert produced. "." stays visible as the last line of the insert. Not changed yet.
