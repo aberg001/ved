@@ -8,3 +8,6 @@ Configuring is done by putting editor commands which run at startup into `~/.ved
 
 Themes are loaded from `~/.ved/themes.json` and set using ":set theme=*theme-name*".
 
+## Building
+Ved requires Go, so make sure you have that.
+Build with `go build`, then copy `ved` somewhere on your path.
