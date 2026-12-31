@@ -29,9 +29,9 @@ func substituteRows(parent EditState, cmd string, syn *Syntax) ([]rline, bool) {
 	if strings.Contains(prog.repl, "\n") {
 		return nil, false
 	}
-	del := tcell.StyleDefault.Foreground(tcell.ColorRed)
-	add := tcell.StyleDefault.Foreground(tcell.ColorGreen)
-	plain := tcell.StyleDefault.Foreground(tcell.ColorDefault)
+	del := tcell.StyleDefault.Foreground(theme.DelFg)
+	add := tcell.StyleDefault.Foreground(theme.AddFg)
+	plain := tcell.StyleDefault.Foreground(theme.Fg)
 	rows := make([]rline, len(parent.Lines))
 	any := false
 	for i, line := range parent.Lines {

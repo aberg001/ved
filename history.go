@@ -48,20 +48,29 @@ const (
 	EffectAppend
 	EffectRead
 	EffectShell
+	EffectFilter
 	EffectQuit
 )
 
 // Effect is one side effect. Lines on a write is the pure slice at the
 // moment that write was recorded, with no earlier read spliced in.
 // At on a read is the gap before lines[At] in that pure slice.
+// A filter snapshots the whole buffer in Lines and carries the name,
+// arguments, dot, and address range the program will see.
 type Effect struct {
-	Kind    EffectKind
-	Path    string
-	Shell   string
-	Quit    QuitClass
-	Lines   []string
-	At      int
-	Replace bool
+	Kind     EffectKind
+	Path     string
+	Shell    string
+	Quit     QuitClass
+	Lines    []string
+	At       int
+	Replace  bool
+	Name     string
+	Args     []string
+	Dot      int
+	Start    int
+	End      int
+	HasRange bool
 }
 
 // Node is one command and, when retained, the state it produced.

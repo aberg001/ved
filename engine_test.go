@@ -160,18 +160,18 @@ func TestDiffLine(t *testing.T) {
 
 func TestExHelp(t *testing.T) {
 	st := EditState{}
-	applyEx(&st, "help i")
+	applyEx(&st, nil, "help i", 0, 0, false)
 	if !strings.Contains(st.Msg, "insert text before") {
 		t.Fatalf("help i: %q", st.Msg)
 	}
-	applyEx(&st, "help")
+	applyEx(&st, nil, "help", 0, 0, false)
 	if !strings.Contains(st.Msg, "commands:") {
 		t.Fatalf("bare help: %q", st.Msg)
 	}
 	if !strings.Contains(st.Msg, " m ") {
 		t.Fatalf("bare help lists commands: %q", st.Msg)
 	}
-	applyEx(&st, "help nope")
+	applyEx(&st, nil, "help nope", 0, 0, false)
 	if !strings.Contains(st.StickyErr, "no help for: nope") {
 		t.Fatalf("unknown topic: StickyErr=%q", st.StickyErr)
 	}

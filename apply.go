@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -485,7 +486,7 @@ func applyTo(st *EditState, effects *[]Effect, text string) error {
 	case 'u':
 		return nil
 	case ':':
-		applyEx(st, rest)
+		applyEx(st, effects, rest, l1, l2, ap.i != 0)
 	default:
 		if n, err := strconv.Atoi(cmdline); err == nil {
 			if n < 1 || n > len(st.Lines) {
@@ -597,10 +598,10 @@ func (st *EditState) exErr(msg string) {
 	st.Msg = msg
 }
 
-func applyEx(st *EditState, rest string) {
+func applyEx(st *EditState, effects *[]Effect, rest string, l1, l2 int, addressed bool) {
 	arg := strings.TrimSpace(rest)
 	if arg == "" {
-		st.exErr("usage: :set nu|nonu|wordwrap|nowrap|lightmode|darkmode")
+		st.exErr("usage: :set nu|nonu|wordwrap|nowrap|theme|lightmode|darkmode")
 		return
 	}
 	f := strings.Fields(arg)
@@ -624,28 +625,108 @@ func applyEx(st *EditState, rest string) {
 		return
 	case "set":
 		if len(f) < 2 {
-			st.exErr("usage: :set nu|nonu|wordwrap|nowrap|lightmode|darkmode")
+			st.exErr("usage: :set nu|nonu|wordwrap|nowrap|theme|lightmode|darkmode")
 			return
 		}
-		switch f[1] {
+		opt, val := f[1], ""
+		if len(f) > 2 {
+			val = strings.Join(f[2:], " ")
+		}
+		if i := strings.IndexByte(opt, '='); i >= 0 {
+			val = opt[i+1:]
+			opt = opt[:i]
+		}
+		switch opt {
 		case "nu", "number":
 			st.ShowNumbers = true
 		case "nonu", "nonumber":
 			st.ShowNumbers = false
+		case "theme":
+			if val == "" && !strings.Contains(f[1], "=") && len(f) == 2 {
+				st.Msg = "theme " + currentTheme()
+				return
+			}
+			if val == "" {
+				st.exErr("usage: :set theme=name")
+				return
+			}
+			if err := selectTheme(val); err != nil {
+				st.exErr(err.Error())
+			}
 		case "lightmode", "light":
-			setLightMode(true)
+			if err := selectTheme("light"); err != nil {
+				st.exErr(err.Error())
+			}
 		case "darkmode", "dark":
-			setLightMode(false)
+			if err := selectTheme("dark"); err != nil {
+				st.exErr(err.Error())
+			}
 		case "wordwrap", "wrap":
 			setWordWrap(true)
 		case "nowrap", "nowordwrap":
 			setWordWrap(false)
 		default:
-			st.exErr("unknown option: " + f[1])
+			st.exErr("unknown option: " + opt)
 		}
 	default:
-		st.exErr("unknown command: :" + f[0])
+		name := f[0]
+		if strings.ContainsAny(name, `/\`) {
+			st.exErr("bad command name: " + name)
+			return
+		}
+		if effects == nil {
+			st.exErr("unknown command: :" + name)
+			return
+		}
+		*effects = append(*effects, Effect{
+			Kind:     EffectFilter,
+			Name:     name,
+			Args:     append([]string(nil), f[1:]...),
+			Lines:    snapshotLines(st.Lines),
+			Dot:      st.Dot,
+			Start:    l1,
+			End:      l2,
+			HasRange: addressed,
+		})
 	}
+}
+
+// filterRange returns the address of an external colon command.
+// Intrinsic commands (:set, :help) and a line with no address return false.
+// The name may still be unfinished, so "1,3:" highlights while it is typed.
+// st is not modified: a search address is resolved on a copy.
+func filterRange(st EditState, cmd string) (l1, l2 int, ok bool) {
+	line := cmd
+	if i := strings.IndexByte(cmd, '\n'); i >= 0 {
+		line = cmd[:i]
+	}
+	cp := cloneState(st)
+	ap := &addrParser{s: line, st: &cp}
+	l1, l2, err := ap.parseRange()
+	if err != nil || ap.i == 0 {
+		return 0, 0, false
+	}
+	rest := strings.TrimLeft(line[ap.i:], " \t")
+	if rest == "" || rest[0] != ':' {
+		return 0, 0, false
+	}
+	name := strings.TrimLeft(rest[1:], " \t")
+	if i := strings.IndexAny(name, " \t"); i >= 0 {
+		name = name[:i]
+	}
+	if name == "set" || name == "help" {
+		return 0, 0, false
+	}
+	if l1 < 1 {
+		l1 = 1
+	}
+	if l2 > len(st.Lines) {
+		l2 = len(st.Lines)
+	}
+	if len(st.Lines) == 0 || l1 > l2 || l1 > len(st.Lines) {
+		return 0, 0, false
+	}
+	return l1, l2, true
 }
 
 // outerCmd is the command letter Apply will dispatch.
@@ -787,6 +868,29 @@ func perform(st EditState, effects []Effect, opts performOpts) performOut {
 			}
 			out.state.Msg = shellStatus(raw)
 			out.shellOut = out.state.Msg
+		case EffectFilter:
+			if !opts.shell {
+				continue
+			}
+			nl, msg, err := runFilter(ef)
+			if err != nil {
+				return fail(err)
+			}
+			held = nil
+			replaced = true
+			out.replaced = true
+			out.pinned = true
+			out.state.Lines = nl
+			out.state.Marks = map[byte]int{}
+			dot := ef.Dot
+			if dot < 1 || dot > len(nl) {
+				dot = len(nl)
+			}
+			out.state.Dot = dot
+			if msg != "" {
+				out.state.Msg = msg
+				out.shellOut = msg
+			}
 		case EffectQuit:
 			out.hasQuit = true
 			out.quit = ef.Quit
@@ -832,6 +936,52 @@ func flushReads(st *EditState, held []heldRead, setDot bool) {
 	if setDot && only != nil {
 		st.Dot = only.at + len(only.lines)
 	}
+}
+
+// runFilter looks up ved-<name> on PATH and replaces nothing itself.
+// The caller installs the returned lines. A nonzero exit is an error
+// and the buffer stays as it was.
+func runFilter(ef Effect) ([]string, string, error) {
+	path, err := exec.LookPath("ved-" + ef.Name)
+	if err != nil {
+		return nil, "", fmt.Errorf("ved-%s: not found", ef.Name)
+	}
+	var stdin []byte
+	if len(ef.Lines) > 0 {
+		stdin = []byte(strings.Join(ef.Lines, "\n") + "\n")
+	}
+	cmd := exec.Command(path, ef.Args...)
+	cmd.Env = vedEnv(ef.Dot, ef.Start, ef.End, ef.HasRange)
+	cmd.Stdin = bytes.NewReader(stdin)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	msg := strings.TrimSpace(stderr.String())
+	if err != nil {
+		if msg == "" {
+			msg = fmt.Sprintf("ved-%s: %v", ef.Name, err)
+		}
+		return nil, "", fmt.Errorf("%s", msg)
+	}
+	return splitFile(raw, true), msg, nil
+}
+
+// vedEnv sets VED_DOT, and VED_START and VED_END only when the command
+// had an address. Any inherited values of those names are dropped.
+func vedEnv(dot, start, end int, hasRange bool) []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+3)
+	for _, e := range env {
+		if strings.HasPrefix(e, "VED_DOT=") || strings.HasPrefix(e, "VED_START=") || strings.HasPrefix(e, "VED_END=") {
+			continue
+		}
+		out = append(out, e)
+	}
+	out = append(out, "VED_DOT="+strconv.Itoa(dot))
+	if hasRange {
+		out = append(out, "VED_START="+strconv.Itoa(start), "VED_END="+strconv.Itoa(end))
+	}
+	return out
 }
 
 func shellStatus(out []byte) string {

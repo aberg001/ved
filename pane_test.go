@@ -107,6 +107,59 @@ func TestTypingPreviewsAgainstTip(t *testing.T) {
 	}
 }
 
+func rowBg(t *testing.T, s tcell.SimulationScreen, text string) tcell.Color {
+	t.Helper()
+	cells, w, h := s.GetContents()
+	if w == 0 {
+		t.Fatal("screen width 0")
+	}
+	for r := 0; r < h; r++ {
+		row := screenRow(cells, w, r)
+		if !strings.Contains(row, text) {
+			continue
+		}
+		_, bg, _ := cells[r*w+4].Style.Decompose()
+		return bg
+	}
+	t.Fatalf("no row containing %q", text)
+	return 0
+}
+
+func TestFilterRangeHighlightsWhileTyping(t *testing.T) {
+	s := tcell.NewSimulationScreen("UTF-8")
+	if err := s.Init(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Fini() })
+	s.SetSize(40, 16)
+	ui := &UI{
+		screen:    s,
+		list:      NewList("t.txt", []string{"one", "two", "three", "four"}),
+		syn:       LoadSyntaxDB(""),
+		editLines: []string{"2,3:upper"},
+	}
+	ui.draw()
+	if bg := rowBg(t, s, "two"); bg != tcell.ColorNavy {
+		t.Fatalf("line two background %v", bg)
+	}
+	if bg := rowBg(t, s, "three"); bg != tcell.ColorNavy {
+		t.Fatalf("line three background %v", bg)
+	}
+	if bg := rowBg(t, s, "one"); bg == tcell.ColorNavy {
+		t.Fatal("line one was highlighted")
+	}
+	// dot is the last line, outside the range, and keeps its own background
+	if bg := rowBg(t, s, "four"); bg != tcell.ColorDarkSlateGray {
+		t.Fatalf("dot background %v", bg)
+	}
+
+	ui.editLines = []string{":upper"}
+	ui.draw()
+	if bg := rowBg(t, s, "two"); bg == tcell.ColorNavy {
+		t.Fatal("unaddressed :upper highlighted a line")
+	}
+}
+
 func TestLongDeleteShowsBothEnds(t *testing.T) {
 	const height = 24
 	lines := make([]string, 200)

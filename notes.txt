@@ -35,18 +35,19 @@ Small commands, each one independent:
 - *done* (already worked) s/foo/"&"/ changes 'foo' to '"foo"'. s/f(oo)/\1&/ changes 'foo' to 'oofoo'. `(` starts a group; `\(` is a literal parenthesis.
 - *done* s/// modifiers, strung together like Perl. `i` ignores case. A number is the nth match, so s/hi/bye/3i replaces the third hi, hI, Hi, or HI with bye. `g` already replaces every match.
 - *done* In s///, a bare `$` in the replacement should be literal, as in ed, so s/%foo/$foo changes the hash to a scalar. `\$` should pass a `$` through to Go, so s/%foo/\$foo is the named capture. `&` and `\1`..\9 still expand. The old `$$` workaround would then insert two dollar signs.
-- implement z and Z to preview next/previous screen (like pgup/dn).  Repeated zzz shows three screens down.
+- implement z and Z to preview next/previous screen (like pgup/dn).  Repeated zzz shows three screens down. 1z shows the second screen worth of text, 1zz shows the third. The number of lines jumped may be variable due to line wrapping, each 'z' should make the bottommost visible line become the topmost visible line.
 - change help reporting to take over the buffer window until the user leaves that line. Spell out where a pattern differs from ed. `(` starts a group and `\(` is a literal parenthesis, the reverse of ed. The command shows the effect immediately, so this is learnable, but help should say it.
 - Add keystroke ctrl-x to "re-Execute" a !/e/E/w/W/: command
+- After 'e' command, dot is not set.  It should probably default to $.
 - Add a check each time the user starts to enter a new command that checks if the file has been modified.  If so show it boldly -- like a red status bar.
 
 Larger, after the pane is settled:
 - *done* Entering "1a<cr><cr>.<cr>" should add a new, blank line 2.  Instead it's a no-op.
 - add a '|' command to run text through a sub-shell.  e.g. "1,3|sort" would sort lines 1-3 via /usr/bin/sort
 - *done* Add a 'S' command to split lines.  Takes a regex, like 's' and splits the line into multiple lines: text before the match (if any), the match, text after the match (if any).  A 'g' modifier could make many new lines, e.g."S/ /g" on 'a b c d' would change dot to seven lines, ['a', ' ', 'b', ' ', 'c', ' ', 'd']
-- :set lightmode/darkmode: palette and :set exist and the history pane uses them. Buffer, diff, and status colors are still hardcoded.
+- *done* :set lightmode/darkmode: palette and :set exist and the history pane uses them. Buffer, diff, and status colors are still hardcoded.
 - :eval foo <args> -- invoke executable foo, then execute as commands each line of its output.  With an address range, send the range to stdin.
-- :foo <args> -- if not an intrinsic command, search the path for an executable 'ved-foo' and invoke that with the rest of the line as arguments. Set environment variables for dot, start and end addresses (if provided) and then pipe the whole file into stdin and replace the buffer with whatever it gets from stdout.  Retain dot after, if it's within range.
+- :foo <args> -- if not an intrinsic command, search the path for an executable 'ved-foo' and invoke that with the rest of the line as arguments. Set environment variables for dot, start and end addresses (if provided) and then pipe the whole file into stdin and replace the buffer with whatever it gets from stdout.  Retain dot after, if it's legal, $ otherwise.
 - syntax highlighting. The highlighter exists; it loads only from /rool-drive/ved/syntax.conf.
 - smart completion
 - Implement a graphical version (via shell app?) so it can be launched as an app, like gvim/mvim.

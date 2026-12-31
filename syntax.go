@@ -29,17 +29,6 @@ type SyntaxDB struct {
 	Fallback *Syntax
 }
 
-// Color names accepted in the config.
-var colorNames = map[string]tcell.Color{
-	"red": tcell.ColorRed, "green": tcell.ColorGreen, "yellow": tcell.ColorYellow,
-	"blue": tcell.ColorBlue, "magenta": tcell.ColorPurple, "cyan": tcell.ColorTeal,
-	"white": tcell.ColorWhite, "gray": tcell.ColorGray, "grey": tcell.ColorGray,
-	"orange": tcell.ColorOrangeRed, "darkred": tcell.ColorDarkRed, "darkgreen": tcell.ColorDarkGreen,
-	"darkblue": tcell.ColorDarkBlue, "darkcyan": tcell.ColorDarkCyan, "darkmagenta": tcell.ColorDarkMagenta,
-	"darkyellow": tcell.ColorOlive, "brown": tcell.ColorOlive,
-	"bold": tcell.ColorDefault, // handled as attribute below
-}
-
 func parseStyle(spec string) tcell.Style {
 	st := tcell.StyleDefault
 	for _, tok := range strings.Fields(strings.ToLower(spec)) {
@@ -53,7 +42,7 @@ func parseStyle(spec string) tcell.Style {
 		case "dim":
 			st = st.Dim(true)
 		default:
-			if c, ok := colorNames[tok]; ok && c != tcell.ColorDefault {
+			if c, err := parseColor(tok); err == nil {
 				st = st.Foreground(c)
 			}
 		}

@@ -24,14 +24,16 @@ type UI struct {
 	killRing  []string // most recent kill first
 	quit      bool
 	// appendMode is only the line-at-a-time feeder for startup scripts
-	// (-e and ~/.vedrc). Interactive editing never sets it: the command
+	// (-e and ~/.ved/startup). Interactive editing never sets it: the command
 	// window is ordinary text, and a "." line is just the last line of
 	// an a/i/c command.
 	appendMode bool
 	appendIdx  int // index of the script command collecting a body
 	// quiet: commands committed while set are marked Hidden (not shown in
-	// history) — used when executing ~/.vedrc at startup
+	// history) — used when executing ~/.ved/startup at startup
 	quiet bool
+	// themeErr is a themes.json load error from startup, shown until a command runs.
+	themeErr string
 	// last computed screen position of the editing cursor (set by drawCmdPane)
 	cursorRow int
 	cursorCol int
@@ -177,12 +179,20 @@ func main() {
 
 	ui := &UI{screen: screen, list: list, syn: syn, editLines: []string{""}}
 
-	// Execute ~/.vedrc lines silently at startup: commands apply (settings
+	// User themes load before startup, so ~/.ved/startup can :set theme=name.
+	// A missing themes file leaves the built-in light and dark themes.
+	if err := loadUserThemes(); err != nil {
+		ui.themeErr = err.Error()
+	} else {
+		applyUserTheme()
+	}
+
+	// Execute ~/.ved/startup lines silently: commands apply (settings
 	// like :set nu take effect) but are marked Hidden so they never show in
 	// the command history pane. Errors are reported on the status line and
 	// don't stop the session.
 	if home, err := os.UserHomeDir(); err == nil {
-		if data, err := os.ReadFile(filepath.Join(home, ".vedrc")); err == nil {
+		if data, err := os.ReadFile(filepath.Join(home, ".ved", "startup")); err == nil {
 			for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
 				if strings.TrimSpace(line) == "" {
 					continue
@@ -196,7 +206,7 @@ func main() {
 		}
 	}
 
-	screen.SetStyle(tcell.StyleDefault.Background(tcell.ColorDefault).Foreground(tcell.ColorDefault))
+	screen.SetStyle(tcell.StyleDefault.Background(theme.Bg).Foreground(theme.Fg))
 
 	for !ui.quit {
 		ui.draw()
@@ -904,11 +914,11 @@ func (u *UI) diffRows(base, preview []string, syn *Syntax, mv *MoveInfo) []rline
 				rows = append(rows, rline{text: preview[i], kind: 2, lineNum: i + 1, pair: pair})
 			}
 			if ch.OldEnd-ch.OldStart == 1 && ch.NewEnd-ch.NewStart == 1 && u.editIsSub() {
-				delSt := tcell.StyleDefault.Foreground(tcell.ColorRed)
-				addSt := tcell.StyleDefault.Foreground(tcell.ColorGreen)
+				delSt := tcell.StyleDefault.Foreground(theme.DelFg)
+				addSt := tcell.StyleDefault.Foreground(theme.AddFg)
 				rows[len(rows)-2].styles, rows[len(rows)-1].styles = charDiffPair(
 					base[ch.OldStart], preview[ch.NewStart], syn, delSt, addSt,
-					tcell.StyleDefault.Foreground(tcell.ColorDefault))
+					tcell.StyleDefault.Foreground(theme.Fg))
 			}
 			oi, ni = ch.OldEnd, ch.NewEnd
 			ci++
@@ -929,6 +939,7 @@ func (u *UI) diffRows(base, preview []string, syn *Syntax, mv *MoveInfo) []rline
 func (u *UI) draw() {
 	s := u.screen
 	w, h := s.Size()
+	s.SetStyle(tcell.StyleDefault.Background(theme.Bg).Foreground(theme.Fg))
 	s.Clear()
 	statusRow := h - 1 - cmdPaneHeight(h)
 	topRows := statusRow
@@ -976,10 +987,32 @@ func (u *UI) draw() {
 			shown = append(shown, viewRow{rline: rl, piece: p.Text, start: p.Start, cont: i > 0})
 		}
 	}
+	// An addressed :foo has not changed the buffer yet. Highlight the
+	// lines the address names, and keep that span on screen while it is typed.
+	hi1, hi2, hiOK := 0, 0, false
+	if sameLines(view.shown.Lines, view.parent.Lines) {
+		hi1, hi2, hiOK = filterRange(view.parent, view.cmd)
+	}
 	// No line change: keep dot centered. A change anchors the pane instead,
 	// so a delete at the top of a long file is not scrolled off to show dot.
 	target, spanEnd := 0, 1
-	if dot > 0 {
+	if hiOK {
+		target = -1
+		for i, vr := range shown {
+			if vr.kind != 0 || vr.lineNum < hi1 || vr.lineNum > hi2 {
+				continue
+			}
+			if target < 0 {
+				target = i
+			}
+			spanEnd = i + 1
+		}
+		if target < 0 {
+			target = 0
+			spanEnd = 1
+			hiOK = false
+		}
+	} else if dot > 0 {
 		target = -1
 		for i, vr := range shown {
 			same := vr.lineNum == dot && vr.kind != 1 && vr.kind != 5
@@ -1001,32 +1034,38 @@ func (u *UI) draw() {
 	}
 	shown = bufferView(shown, topRows, target, spanEnd)
 	// dot highlight style: subtle background for the current line
-	dotBg := tcell.ColorDarkSlateGray
+	dotBg := theme.DotBg
+	rangeBg := theme.RangeBg
 	for r := 0; r < topRows; r++ {
 		if r >= len(shown) {
 			break
 		}
 		vr := shown[r]
 		isDot := vr.lineNum == dot && dot > 0 && vr.kind != 1 && vr.kind != 5
-		numSt := tcell.StyleDefault.Foreground(tcell.ColorSteelBlue)
+		inRange := hiOK && vr.kind == 0 && vr.lineNum >= hi1 && vr.lineNum <= hi2
+		numSt := tcell.StyleDefault.Foreground(theme.NumFg).Background(theme.Bg)
 		var bodySt tcell.Style
 		switch vr.kind {
 		case 1:
-			bodySt = tcell.StyleDefault.Foreground(tcell.ColorRed)
+			bodySt = tcell.StyleDefault.Foreground(theme.DelFg)
 		case 2:
-			bodySt = tcell.StyleDefault.Foreground(tcell.ColorGreen)
+			bodySt = tcell.StyleDefault.Foreground(theme.AddFg)
 		case 3:
-			bodySt = tcell.StyleDefault.Foreground(tcell.ColorYellow)
+			bodySt = tcell.StyleDefault.Foreground(theme.ModFg)
 		case 4:
-			bodySt = tcell.StyleDefault.Foreground(tcell.ColorTeal).Bold(true)
+			bodySt = tcell.StyleDefault.Foreground(theme.MoveFg).Bold(true)
 		case 5:
-			bodySt = tcell.StyleDefault.Foreground(tcell.ColorGray)
+			bodySt = tcell.StyleDefault.Foreground(theme.GapFg)
 		default:
-			bodySt = tcell.StyleDefault.Foreground(tcell.ColorDefault)
+			bodySt = tcell.StyleDefault.Foreground(theme.Fg)
 		}
+		bodySt = bodySt.Background(theme.Bg)
 		if isDot {
 			numSt = numSt.Background(dotBg)
 			bodySt = bodySt.Background(dotBg)
+		} else if inRange {
+			numSt = numSt.Background(rangeBg)
+			bodySt = bodySt.Background(rangeBg)
 		}
 		gutter := bufferGutter(textCol, view.shown.ShowNumbers, vr.lineNum, vr.kind, vr.cont)
 		// Style only what this row shows. A wrapped piece already fits;
@@ -1080,13 +1119,27 @@ func (u *UI) draw() {
 				st = diffStyles[i-gutterR]
 				if isDot {
 					st = st.Background(dotBg)
+				} else if inRange {
+					st = st.Background(rangeBg)
 				}
 			} else if i-gutterR < len(bodyStyles) {
 				st = bodyStyles[i-gutterR]
 			}
-			styles[i] = st
+			styles[i] = withThemeBg(st)
 		}
 		drawStyledLine(s, 0, r, w, string(rrunes), styles, bodySt, true)
+		// The rest of the row is not part of the text. Paint it with the
+		// same background so a space between words matches the letters.
+		rowBg := theme.Bg
+		if isDot {
+			rowBg = dotBg
+		} else if inRange {
+			rowBg = rangeBg
+		}
+		fill := tcell.StyleDefault.Foreground(theme.Fg).Background(rowBg)
+		for x := len(rrunes); x < w; x++ {
+			s.SetContent(x, r, ' ', nil, fill)
+		}
 	}
 	if len(rows) == 0 && topRows > 0 {
 		// empty buffer
@@ -1108,13 +1161,17 @@ func (u *UI) draw() {
 	case skipStatus:
 		status = " " + note
 	}
-	statusSt := tcell.StyleDefault.Background(tcell.ColorDarkBlue).Foreground(tcell.ColorWhite)
+	if u.themeErr != "" && view.shown.Msg == "" && view.previewErr == "" {
+		status = " " + u.themeErr
+	}
+	statusSt := tcell.StyleDefault.Background(theme.StatusBg).Foreground(theme.StatusFg)
 	red := (view.differ && view.previewErr != "") ||
 		(view.shown.StickyErr != "" && strings.TrimSpace(status) == view.shown.StickyErr) ||
 		(!view.differ && view.nodeErr != "") ||
-		skipStatus
+		skipStatus ||
+		(u.themeErr != "" && strings.TrimSpace(status) == u.themeErr)
 	if red {
-		statusSt = tcell.StyleDefault.Background(tcell.ColorDarkRed).Foreground(tcell.ColorWhite).Bold(true)
+		statusSt = tcell.StyleDefault.Background(theme.ErrBg).Foreground(theme.ErrFg).Bold(true)
 	}
 	if r := []rune(status); len(r) > w {
 		status = string(r[:w])
@@ -1335,10 +1392,14 @@ func (u *UI) drawCmdPane(top, height, width, textCol int, previewErr string) {
 		}
 	}
 
+	blank := tcell.StyleDefault.Background(theme.Bg).Foreground(theme.Fg)
 	for r := 0; r < height; r++ {
 		idx := viewTop + r
 		if idx >= len(rows) {
-			break
+			for x := 0; x < width; x++ {
+				s.SetContent(x, top+r, ' ', nil, blank)
+			}
+			continue
 		}
 		pr := rows[idx]
 		st := tcell.StyleDefault
@@ -1353,10 +1414,17 @@ func (u *UI) drawCmdPane(top, height, width, textCol int, previewErr string) {
 		} else {
 			st = st.Foreground(theme.HistHint)
 		}
+		st = st.Background(theme.Bg)
 		line := pr.prefix + pr.content
 		drawText(s, 0, top+r, width, line, st)
 		if start, shown, ok := fitNote(width, len([]rune(line)), pr.note); ok {
-			drawText(s, start, top+r, width, shown, tcell.StyleDefault.Foreground(theme.DelFg))
+			drawText(s, start, top+r, width, shown, tcell.StyleDefault.Foreground(theme.DelFg).Background(theme.Bg))
+		}
+		for x := len([]rune(line)); x < width; x++ {
+			if start, _, ok := fitNote(width, len([]rune(line)), pr.note); ok && x >= start {
+				continue
+			}
+			s.SetContent(x, top+r, ' ', nil, st)
 		}
 	}
 }

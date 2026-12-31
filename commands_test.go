@@ -3,6 +3,12 @@ package main
 import "testing"
 
 func TestSetTheme(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Cleanup(func() {
+		userThemes = map[string]Palette{}
+		theme = darkPalette
+		themeName = "dark"
+	})
 	st := EditState{}
 	next, _, err := Apply(st, ":set lightmode")
 	if err != nil || next.StickyErr != "" {
